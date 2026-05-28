@@ -1,7 +1,7 @@
 import axios from "axios";
 
 // Use your env variable
-const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5001/api";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5000/api";
 
 export interface BlockData {
   aqi: number;

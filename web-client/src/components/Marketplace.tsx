@@ -50,7 +50,7 @@ const vendors: Vendor[] = [
     logo: '🦠',
     website: 'https://www.alcarbotechnologies.com.hk',
     price: '$500-800/panel',
-    description: 'Revolutionary algae photobioreactor systems designed to absorb and neutralize CO₂.',
+    description: 'Revolutionary algae photobioreactor systems designed to neutralize emissions.',
     location: 'Hong Kong, Global',
     rating: 4.7,
     certifications: ['Carbon Trust Certified', 'ISO 9001']
@@ -62,7 +62,7 @@ const vendors: Vendor[] = [
     logo: '🔬',
     website: 'https://www.carbelim.io',
     price: '$600-1000/panel',
-    description: 'Microalgae CCUS technology transforming CO₂ streams into valuable biomass.',
+    description: 'Microalgae CCUS technology transforming emissions into valuable biomass.',
     location: 'Europe, North America',
     rating: 4.6,
     certifications: ['EU Carbon Removal Certified', 'Verified Carbon Standard']
@@ -75,8 +75,8 @@ const vendors: Vendor[] = [
     intervention: 'Direct Air Capture',
     logo: '🌪️',
     website: 'https://climeworks.com',
-    price: '$600-1200/tonne CO₂',
-    description: 'Pioneer in direct air capture technology with modular CO₂ collectors powered by renewable energy.',
+    price: '$600-1200/tonne emissions',
+    description: 'Pioneer in air capture technology with modular emission collectors powered by renewable energy.',
     location: 'Switzerland, Global',
     rating: 4.9,
     certifications: ['Gold Standard', 'Verified Carbon Standard', 'ISO 14064']
@@ -87,8 +87,8 @@ const vendors: Vendor[] = [
     intervention: 'Direct Air Capture',
     logo: '⚙️',
     website: 'https://carbonengineering.com',
-    price: '$400-800/tonne CO₂',
-    description: 'Large-scale direct air capture technology with geological storage solutions.',
+    price: '$400-800/tonne emissions',
+    description: 'Large-scale air capture technology with geological storage solutions.',
     location: 'Canada, US',
     rating: 4.8,
     certifications: ['California LCFS', 'Clean Development Mechanism']
@@ -128,7 +128,7 @@ const vendors: Vendor[] = [
     logo: '🌱',
     website: 'https://www.sitos.earth',
     price: '$300-600/tonne',
-    description: 'High-quality durable biochar production using slow pyrolysis for carbon sequestration.',
+    description: 'High-quality durable biochar production using slow pyrolysis for environmental sequestration.',
     location: 'US, Canada',
     rating: 4.8,
     certifications: ['Biochar Quality Mandate', 'Carbon Future Registry']
@@ -201,8 +201,8 @@ const Marketplace: React.FC = () => {
         <button className="back-button" onClick={handleBackToDashboard}>
           ← Back to Dashboard
         </button>
-        <h1>🏪 Carbon Solutions Marketplace</h1>
-        <p>Find verified vendors for your carbon reduction interventions</p>
+        <h1>🏪 Green Solutions Marketplace</h1>
+        <p>Find verified vendors for your emission reduction interventions</p>
       </div>
 
       <div className="marketplace-filters">

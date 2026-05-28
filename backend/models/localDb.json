@@ -1,0 +1,185 @@
+{
+  "users": [
+    {
+      "name": "Test User",
+      "email": "copilot_test_2026@example.com",
+      "password": "$2a$10$StNFp2KZYHr2MnKIo0A/w.oIfZaoreHKwPCppUuElTnXNMMF8cOji",
+      "createdAt": "2026-04-04T19:37:04.009Z",
+      "updatedAt": "2026-04-04T19:37:31.666Z",
+      "_id": "69d168605b649827cb7d436a",
+      "totalCarbonSaved": 2.1,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "Dhivya",
+      "email": "test@gmail.com",
+      "password": "$2a$10$5k4TNj4.T1o.V/CGCK7pauIXA5jL0PdpEZYQsTIp03MjwlqbEc9PK",
+      "createdAt": "2026-04-04T19:47:09.771Z",
+      "updatedAt": "2026-04-04T20:29:31.427Z",
+      "_id": "69d16abd5b649827cb7d436c",
+      "totalCarbonSaved": 8.7646,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "Test User",
+      "email": "test@example.com",
+      "password": "$2a$10$preFaLR5xB2aZUSwlbJqzOP11rDwH4A6WGXY4Ng3uCXwN2aoeWEZy",
+      "createdAt": "2026-04-04T20:18:27.253Z",
+      "updatedAt": "2026-04-04T20:18:27.253Z",
+      "_id": "69d172135b649827cb7d436d"
+    },
+    {
+      "name": "Test User",
+      "email": "test1775333927330@example.com",
+      "password": "$2a$10$JI6jkg/loUwCI8LH9.BSvOeX0QSKEGhUy4JszEFJJedWY7I7qAz/m",
+      "createdAt": "2026-04-04T20:18:47.433Z",
+      "updatedAt": "2026-04-04T20:18:47.515Z",
+      "_id": "69d172275b649827cb7d436e",
+      "totalCarbonSaved": 25,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "Test User",
+      "email": "test1775333939573@example.com",
+      "password": "$2a$10$9dlfzGxJzeJsqmrdjtCUeeh7gxSvZ6JftmfbU2wOo3bCKUYtJ6xC.",
+      "createdAt": "2026-04-04T20:18:59.678Z",
+      "updatedAt": "2026-04-04T20:18:59.812Z",
+      "_id": "69d172335b649827cb7d4370",
+      "totalCarbonSaved": 25,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "Test User",
+      "email": "test1775333960862@example.com",
+      "password": "$2a$10$PCXn4DxfVJ280.X4bkr1uOTTipe8UevkkPIE/JkBijo.3/7kBisey",
+      "createdAt": "2026-04-04T20:19:20.971Z",
+      "updatedAt": "2026-04-04T20:19:21.058Z",
+      "_id": "69d172485b649827cb7d4372",
+      "totalCarbonSaved": 25,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "John",
+      "email": "john@gmail.com",
+      "password": "$2a$10$qX0REiT6kX27SF1IsgY9q.Gr1oKqCWcb5D.J/T4UIxeX/TOxqS7b6",
+      "createdAt": "2026-04-05T07:12:21.161Z",
+      "updatedAt": "2026-04-05T07:12:27.718Z",
+      "_id": "69d20b555b649827cb7d4375",
+      "totalCarbonSaved": 6.4273,
+      "totalCreditsSaved": 1
+    },
+    {
+      "name": "MongoDB Test User",
+      "email": "test_1775373606682@carbonapp.com",
+      "password": "$2a$10$BYTRZv1GmfH0TVRe2SLuUegwcjeOK1Wx1T.uQss3veHqXBP4ao4jq",
+      "createdAt": "2026-04-05T07:20:06.934Z",
+      "updatedAt": "2026-04-05T07:20:14.650Z",
+      "_id": "69d20d265b649827cb7d4377",
+      "totalCarbonSaved": 25.5,
+      "totalCreditsSaved": 1
+    }
+  ],
+  "carbonCredits": [
+    {
+      "userId": "69d168605b649827cb7d436a",
+      "route": {
+        "id": "route-test-1",
+        "type": "eco",
+        "optimizationTriggered": false,
+        "summary": {
+          "distanceKm": 5.3,
+          "durationMin": 12,
+          "carbon": 2.1,
+          "averageAQI": 45
+        }
+      },
+      "carbonSaved": 2.1,
+      "distance": 5.3,
+      "storedAt": "2026-04-04T19:37:31.663Z",
+      "updatedAt": "2026-04-04T19:37:31.663Z",
+      "_id": "69d1687b5b649827cb7d436b"
+    },
+    {
+      "userId": "69d172275b649827cb7d436e",
+      "route": {
+        "type": "eco"
+      },
+      "carbonSaved": 25,
+      "distance": 350,
+      "storedAt": "2026-04-04T20:18:47.512Z",
+      "updatedAt": "2026-04-04T20:18:47.512Z",
+      "_id": "69d172275b649827cb7d436f"
+    },
+    {
+      "userId": "69d172335b649827cb7d4370",
+      "route": {
+        "type": "eco"
+      },
+      "carbonSaved": 25,
+      "distance": 350,
+      "storedAt": "2026-04-04T20:18:59.810Z",
+      "updatedAt": "2026-04-04T20:18:59.810Z",
+      "_id": "69d172335b649827cb7d4371"
+    },
+    {
+      "userId": "69d172485b649827cb7d4372",
+      "route": {
+        "type": "eco"
+      },
+      "carbonSaved": 25,
+      "distance": 350,
+      "storedAt": "2026-04-04T20:19:21.055Z",
+      "updatedAt": "2026-04-04T20:19:21.055Z",
+      "_id": "69d172495b649827cb7d4373"
+    },
+    {
+      "userId": "69d16abd5b649827cb7d436c",
+      "route": {
+        "id": "route-0",
+        "type": "shortest",
+        "optimizationTriggered": false,
+        "summary": {
+          "distanceKm": 517.0154,
+          "durationMin": 397,
+          "carbon": 95.80772972703632,
+          "averageAQI": 72
+        }
+      },
+      "carbonSaved": 8.7646,
+      "distance": 517.0154,
+      "storedAt": "2026-04-04T20:29:31.424Z",
+      "updatedAt": "2026-04-04T20:29:31.424Z",
+      "_id": "69d174ab5b649827cb7d4374"
+    },
+    {
+      "userId": "69d20b555b649827cb7d4375",
+      "route": {
+        "id": "route-0",
+        "type": "shortest",
+        "optimizationTriggered": false,
+        "summary": {
+          "distanceKm": 517.0154,
+          "durationMin": 397,
+          "carbon": 114.7206483879679,
+          "averageAQI": 88
+        }
+      },
+      "carbonSaved": 6.4273,
+      "distance": 517.0154,
+      "storedAt": "2026-04-05T07:12:27.714Z",
+      "updatedAt": "2026-04-05T07:12:27.714Z",
+      "_id": "69d20b5b5b649827cb7d4376"
+    },
+    {
+      "userId": "69d20d265b649827cb7d4377",
+      "route": {
+        "type": "eco"
+      },
+      "carbonSaved": 25.5,
+      "distance": 350,
+      "storedAt": "2026-04-05T07:20:14.647Z",
+      "updatedAt": "2026-04-05T07:20:14.647Z",
+      "_id": "69d20d2e5b649827cb7d4378"
+    }
+  ]
+}

@@ -12,7 +12,11 @@ import { DashboardPanel } from "./DashboardPanel";
  */
 import { type Location } from "./LocationSearchInput";
 
-const DashboardPage: React.FC = () => {
+interface DashboardPageProps {
+  onOpenAuth?: (callback?: () => void) => void;
+}
+
+const DashboardPage: React.FC<DashboardPageProps> = ({ onOpenAuth }) => {
   const [origin, setOrigin] = useState<Location | null>(null);
   const [destination, setDestination] = useState<Location | null>(null);
   const [routeData, setRouteData] = useState<RouteResponse | null>(null);
@@ -27,6 +31,8 @@ const DashboardPage: React.FC = () => {
       return;
     }
     setLoading(true);
+    console.log('ORIGIN:', origin);
+    console.log('DESTINATION:', destination);
     try {
       const data = await calculateRoute(
         { lat: origin.lat, lon: origin.lon },
@@ -82,6 +88,7 @@ const DashboardPage: React.FC = () => {
           onCalculateRoute={handleCalculateRoute}
           origin={origin}
           destination={destination}
+          loading={loading}
         />
 
         <main style={{ flex: 1, position: "relative", height: "100%" }}>
@@ -109,7 +116,15 @@ const DashboardPage: React.FC = () => {
           )}
         </main>
 
-        <DashboardPanel routeData={routeData} loading={loading} />
+        <DashboardPanel 
+          routeData={routeData} 
+          loading={loading}
+          onOpenAuth={onOpenAuth}
+          onCarbonStored={() => {
+            // Refresh route data or similar actions
+            console.log('Carbon credits stored successfully');
+          }}
+        />
       </div>
     </div>
   );

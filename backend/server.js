@@ -1,322 +1,133 @@
-console.log("🚨 /api/route HIT - NEW CODE RUNNING");
+/* ═══════════════════════════════════════════════════════════════════
+  Pollution-Aware Route Planning — Backend Server
+  Environmental Route Evaluation System using Real-Time Data
+  ═══════════════════════════════════════════════════════════════════ */
+
 require('dotenv').config();
+
 const express = require('express');
 const cors = require('cors');
 const axios = require('axios');
 
-const { GoogleGenerativeAI } = require("@google/generative-ai");
-
-const { Connection, Keypair, PublicKey } = require('@solana/web3.js');
-const {
-  getOrCreateAssociatedTokenAccount,
-  mintTo
-} = require('@solana/spl-token');
-
-const jwt = require('jsonwebtoken');
-const jwksClient = require('jwks-rsa');
+const authRoutes = require('./routes/auth');
+const carbonRoutes = require('./routes/carbon');
+const { connectDB } = require('./models/User');
 
 const app = express();
-
-app.use(express.json());
-
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
 app.use(cors({
-  origin: "*",
-  methods: ["GET", "POST", "OPTIONS"],
-  allowedHeaders: ["Content-Type"]
+  origin: '*',
+  methods: ['GET', 'POST', 'OPTIONS', 'PUT', 'DELETE'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
 }));
 
-// Connectivity Test Endpoint
-app.get("/test", (req, res) => {
-  res.json({
-    status: "ok",
-    message: "Backend reachable"
-  });
-});
+// Optional: MongoDB connection (only needed for carbon storage/auth)
+connectDB().catch(err => console.warn('⚠️ MongoDB offline (routing still works):', err.message));
+
+app.use('/auth', authRoutes);
+app.use('/carbon', carbonRoutes);
+app.get('/test', (req, res) => res.json({ status: 'ok', message: 'Backend reachable' }));
 
 /* ─────────────────── CONFIG ─────────────────── */
 
-const GEMINI_KEY = process.env.GEMINI_API_KEY;
+const { MAPBOX_ACCESS_TOKEN, JWT_SECRET, MONGODB_URI } = process.env;
 
-const AUTH0_DOMAIN = process.env.AUTH0_DOMAIN;
-const AUTH0_AUDIENCE = process.env.AUTH0_AUDIENCE;
+/* ── Timeouts ── */
+const OSRM_TIMEOUT = 20000;
+const CARBON_FACTOR_TIMEOUT = 5000;
+const FAST_API_TIMEOUT = 3000;
+const MAPBOX_TIMEOUT = 3000;
 
-const SOLANA_MINT_ADDRESS = process.env.SOLANA_MINT_ADDRESS;
-const SOLANA_PRIVATE_KEY = process.env.SOLANA_PRIVATE_KEY;
+/* ── OSRM servers (tried in order, failover on error) ── */
+const OSRM_SERVERS = [
+  'https://router.project-osrm.org',
+  'https://routing.openstreetmap.de/routed-car',
+];
 
-// API Keys
-const POSITIONSTACK_KEY = "a24792ebd5bd21c65ea087f2630dd027";
-const TOMTOM_KEY = "fXVNqCBEyaXJdtxAoU7surZO7T232MYC";
+/* ── Scoring model config — change here to retune, nowhere else ── */
+const SCORING = {
+  AQI_MAX: 500,   // US AQI scale ceiling
+  TEMP_MAX: 45,    // °C — reasonable global max for exposure scoring
+  BUILDING_MAX: 200,   // Mapbox tilequery limit param matches this
+  DEFAULT_DENSITY: 40,  // fallback value (0.2 score) if token is missing
+  WEIGHTS: {
+    aqi: 0.4,
+    traffic: 0.3,
+    density: 0.2,
+    weather: 0.1,
+  },
+  FREE_FLOW_KMH: {
+    highway: 100,  // >200km routes
+    mixed: 80,  // 50–200km routes
+    urban: 50,  // <50km routes
+  },
+};
 
-/* ─────────────────── CLIENTS ─────────────────── */
+/* ── Route generation config ── */
+const ROUTE_CONFIG = {
+  LONG_ROUTE_KM: 200,
+  VERY_LONG_ROUTE_KM: 800,
+  MAX_ROUTES_SHORT: 4,
+  MAX_ROUTES_LONG: 2,
+  MAX_ROUTES_VERY_LONG: 2,
+  SIMILARITY_THRESHOLD: 0.08,
+  HOTSPOT_MIN_SPREAD_KM: 2,
+  HOTSPOT_COUNT_SHORT: 3,
+  HOTSPOT_COUNT_LONG: 2,
+  MAX_ROUTE_LENGTH_MULTIPLIER: 1.3,
+  ECO_DETOUR_THRESHOLD_KM: 150,
+  MAX_DETOUR_MULTIPLIER_LONG: 1.2,
+};
 
-const genAI = GEMINI_KEY ? new GoogleGenerativeAI(GEMINI_KEY) : null;
+/* ── Intervention zone config ── */
+const INTERVENTION = {
+  EXPOSURE_THRESHOLD: 0.35,
+  HIGH_EXPOSURE_THRESHOLD: 0.50,
+  MAX_ZONES: 5,
+  MIN_SPREAD_KM: 1.5,
+};
 
-// Solana (optional – won't break if missing)
-const connection = new Connection(
-  "https://api.devnet.solana.com",
-  "confirmed"
-);
+/* ─────────────────── AUTH MIDDLEWARE ─────────────────── */
 
-let mintKeypair;
-let MINT;
+const { verifyToken } = require('./middleware/authMiddleware');
+const requireAuth = (req, res, next) => verifyToken(req, res, next);
 
-try {
-  if (SOLANA_PRIVATE_KEY && SOLANA_MINT_ADDRESS) {
-    mintKeypair = Keypair.fromSecretKey(
-      Uint8Array.from(JSON.parse(SOLANA_PRIVATE_KEY))
-    );
-    MINT = new PublicKey(SOLANA_MINT_ADDRESS);
-  }
-} catch (err) {
-  console.warn("⚠️ Solana disabled:", err.message);
+/* ─────────────────── GEO UTILITIES ─────────────────── */
+
+function isRouteSimilar(routeA, routeB, threshold = ROUTE_CONFIG.SIMILARITY_THRESHOLD) {
+  if (!routeA?.summary?.totalDistance || !routeB?.summary?.totalDistance) return false;
+  const d1 = routeA.summary.totalDistance;
+  const d2 = routeB.summary.totalDistance;
+  const distDiff = Math.abs(d1 - d2) / Math.max(d1, d2);
+  if (distDiff >= threshold) return false;
+
+  const coordsA = routeA.geometry?.coordinates;
+  const coordsB = routeB.geometry?.coordinates;
+  if (!coordsA?.length || !coordsB?.length) return distDiff < threshold;
+
+  const midA = coordsA[Math.floor(coordsA.length / 2)];
+  const midB = coordsB[Math.floor(coordsB.length / 2)];
+  const midpointDist = haversine(midA[1], midA[0], midB[1], midB[0]);
+
+  return midpointDist < 1.0;
 }
-
-/* ─────────────────── AUTH HELPERS ─────────────────── */
-
-const jwks = jwksClient({
-  jwksUri: `https://${AUTH0_DOMAIN}/.well-known/jwks.json`
-});
-
-function getKey(header, cb) {
-  jwks.getSigningKey(header.kid, (err, key) => {
-    cb(null, key.getPublicKey());
-  });
-}
-
-function requireAuth(req, res, next) {
-  const token = req.headers.authorization?.split(' ')[1];
-  if (!token) return res.status(401).json({ error: "Missing token" });
-
-  jwt.verify(
-    token,
-    getKey,
-    {
-      audience: AUTH0_AUDIENCE,
-      issuer: `https://${AUTH0_DOMAIN}/`,
-      algorithms: ['RS256']
-    },
-    (err, decoded) => {
-      if (err) return res.status(401).json({ error: "Invalid token" });
-      req.user = decoded;
-      next();
-    }
-  );
-}
-
-/* ─────────────────── BLOCK DATA LOGIC ─────────────────── */
-
-async function fetchRealAQI(lat, lon, retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
-    try {
-      const aqiRes = await axios.get(
-        `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=us_aqi,pm2_5`,
-        { timeout: 8000 }
-      );
-
-      if (aqiRes.data && aqiRes.data.current && aqiRes.data.current.us_aqi !== undefined && aqiRes.data.current.us_aqi !== null) {
-        const aqi = aqiRes.data.current.us_aqi;
-        console.log(`[AQI] Successfully fetched AQI ${aqi} for ${lat.toFixed(4)},${lon.toFixed(4)}`);
-        return aqi;
-      }
-    } catch (error) {
-      if (attempt === retries) {
-        console.error(`[AQI] Failed to fetch AQI for ${lat.toFixed(4)},${lon.toFixed(4)} after ${retries + 1} attempts:`, error.message);
-      } else {
-        console.warn(`[AQI] Retry ${attempt + 1}/${retries} for ${lat.toFixed(4)},${lon.toFixed(4)}`);
-        await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1))); // Exponential backoff
-      }
-    }
-  }
-
-  // Only fallback if all retries failed
-  console.warn(`[AQI] Using fallback AQI 50 for ${lat.toFixed(4)},${lon.toFixed(4)}`);
-  return 50;
-}
-
-// Simple in-memory cache keyed by ~1km grid (2 decimal places)
-const carbonFactorCache = new Map();
-async function fetchCarbonFactors(lat, lon) {
-  const key = `${lat.toFixed(2)},${lon.toFixed(2)}`;
-  if (carbonFactorCache.has(key)) {
-    return carbonFactorCache.get(key);
-  }
-  const MAPBOX_TOKEN = process.env.MAPBOX_ACCESS_TOKEN;
-
-  // Fetch all 4 real-time data sources in parallel (3s timeout — fallbacks handle failures)
-  const aqiPromise = axios.get(
-    `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=us_aqi,pm2_5`,
-    { timeout: 3000 }
-  );
-
-  const trafficPromise = axios.get(
-    `https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json`,
-    { params: { key: TOMTOM_KEY, point: `${lat},${lon}` }, timeout: 3000 }
-  );
-
-  const mapboxPromise = MAPBOX_TOKEN
-    ? axios.get(
-      `https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/${lon},${lat}.json`,
-      { params: { radius: 200, limit: 50, access_token: MAPBOX_TOKEN }, timeout: 3000 }
-    )
-    : Promise.resolve({ data: { features: [] } });
-
-  const weatherPromise = axios.get(
-    `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m`,
-    { timeout: 3000 }
-  );
-
-  const [aqiRes, trafficRes, mapboxRes, weatherRes] =
-    await Promise.allSettled([aqiPromise, trafficPromise, mapboxPromise, weatherPromise]);
-
-  // Extract real-time AQI
-  let realTimeAQI = 50;
-  if (aqiRes.status === 'fulfilled' && aqiRes.value.data?.current?.us_aqi !== undefined) {
-    realTimeAQI = aqiRes.value.data.current.us_aqi;
-  }
-
-  // Extract real-time traffic data (currentSpeed / freeFlowSpeed)
-  let trafficRatio = 1.0; // Default: no congestion
-  if (trafficRes.status === 'fulfilled' && trafficRes.value.data?.flowSegmentData) {
-    const d = trafficRes.value.data.flowSegmentData;
-    if (d.currentSpeed && d.freeFlowSpeed && d.freeFlowSpeed > 0) {
-      trafficRatio = d.currentSpeed / d.freeFlowSpeed;
-    }
-  }
-
-  // Extract real-time building density (count from Mapbox)
-  let buildingCount = 0;
-  if (mapboxRes.status === 'fulfilled' && mapboxRes.value.data?.features) {
-    buildingCount = mapboxRes.value.data.features.filter(f =>
-      f.properties?.type === 'building' || f.properties?.class === 'building'
-    ).length;
-  }
-
-  // Extract real-time temperature
-  let temperature = 20; // Default: moderate temperature
-  if (weatherRes.status === 'fulfilled' && weatherRes.value.data?.current?.temperature_2m !== undefined) {
-    temperature = weatherRes.value.data.current.temperature_2m;
-  }
-
-  const result = {
-    realTimeAQI,
-    trafficRatio,
-    buildingCount,
-    temperature,
-    currentSpeed: trafficRes.status === 'fulfilled' && trafficRes.value.data?.flowSegmentData?.currentSpeed || 50
-  };
-  carbonFactorCache.set(key, result);
-  return result;
-}
-
-async function fetchBlockData(lat, lon) {
-  const MAPBOX_TOKEN = process.env.MAPBOX_ACCESS_TOKEN;
-
-  const aqiPromise = axios.get(
-    `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${lat}&longitude=${lon}&current=us_aqi,pm2_5`
-  );
-
-  const trafficPromise = axios.get(
-    `https://api.tomtom.com/traffic/services/4/flowSegmentData/absolute/10/json`,
-    { params: { key: TOMTOM_KEY, point: `${lat},${lon}` } }
-  );
-
-  const mapboxPromise = MAPBOX_TOKEN
-    ? axios.get(
-      `https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/${lon},${lat}.json`,
-      { params: { radius: 200, limit: 50, access_token: MAPBOX_TOKEN } }
-    )
-    : Promise.resolve({ data: { features: [] } });
-
-  const [aqiRes, trafficRes, mapboxRes] =
-    await Promise.allSettled([aqiPromise, trafficPromise, mapboxPromise]);
-
-  let aqi = 50;
-  let pm25 = 0;
-
-  if (aqiRes.status === 'fulfilled') {
-    aqi = aqiRes.value.data.current.us_aqi;
-    pm25 = aqiRes.value.data.current.pm2_5;
-  }
-
-  let traffic = "Clear Roads";
-  if (trafficRes.status === 'fulfilled') {
-    const d = trafficRes.value.data.flowSegmentData;
-    if (d) {
-      const r = d.currentSpeed / d.freeFlowSpeed;
-      if (r < 0.5) traffic = "Severe Traffic";
-      else if (r < 0.75) traffic = "Heavy Traffic";
-      else traffic = "Normal Flow";
-    }
-  }
-
-  return { aqi, pm25, traffic };
-}
-
-app.get('/api/geocode', async (req, res) => {
-  const { q } = req.query;
-  if (!q) return res.status(400).json({ error: "Missing query" });
-
-  try {
-    const response = await axios.get(`http://api.positionstack.com/v1/forward`, {
-      params: {
-        access_key: POSITIONSTACK_KEY,
-        query: q,
-        limit: 5
-      },
-      timeout: 5000
-    });
-
-    const data = response.data.data.map(item => ({
-      display_name: item.label,
-      lat: item.latitude,
-      lon: item.longitude
-    }));
-
-    res.json(data);
-  } catch (err) {
-    console.error('Geocode error:', err.message);
-    // Fallback to a simple mock if API fails for demo stability
-    res.json([{
-      display_name: `${q} (Mock Location)`,
-      lat: 12.9716,
-      lon: 77.5946
-    }]);
-  }
-});
-
-app.get('/api/block-data', async (req, res) => {
-  const { lat, lon } = req.query;
-  if (!lat || !lon) return res.status(400).json({ error: "Missing coords" });
-
-  try {
-    const data = await fetchBlockData(+lat, +lon);
-    res.json(data);
-  } catch (err) {
-    console.error('Block data error:', err.message);
-    res.status(500).json({ error: "Block data failed" });
-  }
-});
-
-/* ─────────────────── ECO ROUTING (REAL-TIME, DETERMINISTIC) ─────────────────── */
 
 function haversine(lat1, lon1, lat2, lon2) {
   const R = 6371;
   const dLat = (lat2 - lat1) * Math.PI / 180;
   const dLon = (lon2 - lon1) * Math.PI / 180;
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(lat1 * Math.PI / 180) *
-    Math.cos(lat2 * Math.PI / 180) *
+  const a = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
     Math.sin(dLon / 2) ** 2;
   return R * (2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)));
 }
 
 function calculateBearing(lat1, lon1, lat2, lon2) {
   const dLon = (lon2 - lon1) * Math.PI / 180;
-  const lat1Rad = lat1 * Math.PI / 180;
-  const lat2Rad = lat2 * Math.PI / 180;
-  const y = Math.sin(dLon) * Math.cos(lat2Rad);
-  const x = Math.cos(lat1Rad) * Math.sin(lat2Rad) - Math.sin(lat1Rad) * Math.cos(lat2Rad) * Math.cos(dLon);
+  const y = Math.sin(dLon) * Math.cos(lat2 * Math.PI / 180);
+  const x = Math.cos(lat1 * Math.PI / 180) * Math.sin(lat2 * Math.PI / 180) -
+    Math.sin(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) * Math.cos(dLon);
   return Math.atan2(y, x);
 }
 
@@ -324,925 +135,1037 @@ function offsetCoordinate(lat, lon, bearing, distanceKm) {
   const R = 6371;
   const latRad = lat * Math.PI / 180;
   const lonRad = lon * Math.PI / 180;
-  const angularDistance = distanceKm / R;
-
-  const newLatRad = Math.asin(
-    Math.sin(latRad) * Math.cos(angularDistance) +
-    Math.cos(latRad) * Math.sin(angularDistance) * Math.cos(bearing)
-  );
-
-  const newLonRad = lonRad + Math.atan2(
-    Math.sin(bearing) * Math.sin(angularDistance) * Math.cos(latRad),
-    Math.cos(angularDistance) - Math.sin(latRad) * Math.sin(newLatRad)
-  );
-
-  return {
-    lat: newLatRad * 180 / Math.PI,
-    lon: newLonRad * 180 / Math.PI
-  };
+  const angDist = distanceKm / R;
+  const newLat = Math.asin(
+    Math.sin(latRad) * Math.cos(angDist) +
+    Math.cos(latRad) * Math.sin(angDist) * Math.cos(bearing));
+  const newLon = lonRad + Math.atan2(
+    Math.sin(bearing) * Math.sin(angDist) * Math.cos(latRad),
+    Math.cos(angDist) - Math.sin(latRad) * Math.sin(newLat));
+  return { lat: newLat * 180 / Math.PI, lon: newLon * 180 / Math.PI };
 }
 
-function findPollutedSegments(routeSegments, aqiThreshold = 100) {
-  const pollutedSegments = [];
-  routeSegments.forEach((segment, index) => {
-    if (segment.aqi > aqiThreshold) {
-      pollutedSegments.push({
-        index,
-        segment,
-        start: segment.start,
-        end: segment.end,
-        aqi: segment.aqi
-      });
-    }
-  });
-  return pollutedSegments;
+/* ─────────────────── ADAPTIVE SAMPLING ─────────────────── */
+
+function getMaxSamples(routeLengthKm) {
+  if (routeLengthKm > 1000) return 4;
+  if (routeLengthKm > 500) return 6;
+  if (routeLengthKm > 200) return 10;
+  if (routeLengthKm > 50) return 20;
+  return 40;
 }
 
-function generateDetourWaypoints(origin, destination, pollutedSegments, routeGeometry) {
-  const waypoints = [];
-  const coords = routeGeometry.coordinates;
-  const aqiThreshold = 100;
-  const detourDistanceKm = 5; // Detour 5km perpendicular to avoid pollution
-
-  // Group nearby polluted segments to avoid creating too many waypoints
-  const groupedSegments = [];
-  let currentGroup = null;
-
-  pollutedSegments.forEach(polluted => {
-    const midLat = (polluted.segment.start[0] + polluted.segment.end[0]) / 2;
-    const midLon = (polluted.segment.start[1] + polluted.segment.end[1]) / 2;
-
-    if (!currentGroup || haversine(currentGroup.centerLat, currentGroup.centerLon, midLat, midLon) > 10) {
-      // Start a new group if far enough from current group
-      currentGroup = {
-        centerLat: midLat,
-        centerLon: midLon,
-        segments: [polluted],
-        maxAQI: polluted.aqi
-      };
-      groupedSegments.push(currentGroup);
-    } else {
-      // Add to existing group
-      currentGroup.segments.push(polluted);
-      currentGroup.maxAQI = Math.max(currentGroup.maxAQI, polluted.aqi);
-      // Update center to average
-      const count = currentGroup.segments.length;
-      currentGroup.centerLat = (currentGroup.centerLat * (count - 1) + midLat) / count;
-      currentGroup.centerLon = (currentGroup.centerLon * (count - 1) + midLon) / count;
-    }
-  });
-
-  // Generate waypoints for each group
-  groupedSegments.forEach(group => {
-    // Find the route segment closest to this pollution center
-    let closestIndex = 0;
-    let minDist = Infinity;
-
-    coords.forEach((coord, idx) => {
-      if (idx < coords.length - 1) {
-        const [lon1, lat1] = coord;
-        const [lon2, lat2] = coords[idx + 1];
-        const midLat = (lat1 + lat2) / 2;
-        const midLon = (lon1 + lon2) / 2;
-        const dist = haversine(group.centerLat, group.centerLon, midLat, midLon);
-        if (dist < minDist) {
-          minDist = dist;
-          closestIndex = idx;
-        }
-      }
-    });
-
-    if (closestIndex < coords.length - 1) {
-      const [lon1, lat1] = coords[closestIndex];
-      const [lon2, lat2] = coords[closestIndex + 1];
-      const midLat = (lat1 + lat2) / 2;
-      const midLon = (lon1 + lon2) / 2;
-
-      // Calculate bearing of the route segment
-      const bearing = calculateBearing(lat1, lon1, lat2, lon2);
-
-      // Offset perpendicular to the route (90 degrees)
-      // Choose offset direction based on which side has lower pollution
-      const perpendicularBearing1 = bearing + Math.PI / 2;
-      const perpendicularBearing2 = bearing - Math.PI / 2;
-
-      // Calculate waypoints on both sides
-      const offset1 = offsetCoordinate(midLat, midLon, perpendicularBearing1, detourDistanceKm);
-      const offset2 = offsetCoordinate(midLat, midLon, perpendicularBearing2, detourDistanceKm);
-
-      // Fetch real-time AQI for both sides to choose cleaner path (synchronous for waypoint selection)
-      // Use a simple heuristic: prefer the side that's further from the pollution center
-      const dist1 = haversine(group.centerLat, group.centerLon, offset1.lat, offset1.lon);
-      const dist2 = haversine(group.centerLat, group.centerLon, offset2.lat, offset2.lon);
-
-      // Choose the waypoint that's further from the pollution hotspot
-      const waypoint = dist1 > dist2 ? offset1 : offset2;
-
-      // Only add waypoint if it's significantly different from origin/destination
-      const distFromOrigin = haversine(origin.lat, origin.lon, waypoint.lat, waypoint.lon);
-      const distFromDest = haversine(destination.lat, destination.lon, waypoint.lat, waypoint.lon);
-      const totalDist = haversine(origin.lat, origin.lon, destination.lat, destination.lon);
-
-      if (distFromOrigin > totalDist * 0.1 && distFromDest > totalDist * 0.1) {
-        waypoints.push(waypoint);
-      }
-    }
-  });
-
-  return waypoints;
+function getAdaptiveSampleIndices(coordsLength, maxSamples) {
+  if (coordsLength <= maxSamples)
+    return Array.from({ length: coordsLength }, (_, i) => i);
+  const step = (coordsLength - 1) / (maxSamples - 1);
+  const indices = [];
+  for (let i = 0; i < maxSamples; i++) indices.push(Math.round(i * step));
+  return [...new Set(indices)];
 }
 
-async function calculateCarbonScore(routeGeometry, duration) {
-  if (!routeGeometry || !routeGeometry.coordinates || routeGeometry.coordinates.length < 2) {
-    return { score: 0, segments: [] };
+/* ─────────────────── ENVIRONMENTAL DATA FETCHERS ─────────────────── */
+
+async function fetchBuildingDensity(lat, lon) {
+  /* ── TOKEN GUARD: Skip API call if token is missing or placeholder ── */
+  if (!MAPBOX_ACCESS_TOKEN || MAPBOX_ACCESS_TOKEN === 'your_mapbox_public_token_here' || !MAPBOX_ACCESS_TOKEN.startsWith('pk.')) {
+    console.log(`[BUILDING] No valid Mapbox token — using default density (${SCORING.DEFAULT_DENSITY})`);
+    return SCORING.DEFAULT_DENSITY;
   }
 
+  try {
+    const res = await axios.get(
+      `https://api.mapbox.com/v4/mapbox.mapbox-streets-v8/tilequery/${lon},${lat}.json`,
+      {
+        params: {
+          radius: 500,
+          limit: SCORING.BUILDING_MAX,
+          layers: 'building',
+          access_token: MAPBOX_ACCESS_TOKEN,
+        },
+        timeout: MAPBOX_TIMEOUT,
+      }
+    );
+    const count = res.data?.features?.length ?? 0;
+    console.log(`[BUILDING] ${count} buildings near ${lat.toFixed(4)}, ${lon.toFixed(4)}`);
+    return count;
+  } catch (e) {
+    console.log(`[BUILDING] Mapbox failed: ${e.message}`);
+    return 0;
+  }
+}
+
+/**
+ * Fetch AQI, temperature, and building density for a single coordinate.
+ * Traffic is supplied externally as localSpeedMs (from OSRM annotations)
+ * so it varies per segment rather than being a flat route average.
+ *
+ * @param {number} lat
+ * @param {number} lon
+ * @param {number|null} localSpeedMs  — per-segment speed in m/s from OSRM annotations
+ */
+async function fetchCarbonFactors(lat, lon, localSpeedMs = null) {
+  const [aqiRes, weatherRes, buildingRes] = await Promise.allSettled([
+    axios.get(
+      `https://air-quality-api.open-meteo.com/v1/air-quality` +
+      `?latitude=${lat}&longitude=${lon}&current=us_aqi,pm2_5`,
+      { timeout: CARBON_FACTOR_TIMEOUT }
+    ),
+    axios.get(
+      `https://api.open-meteo.com/v1/forecast` +
+      `?latitude=${lat}&longitude=${lon}&current=temperature_2m`,
+      { timeout: CARBON_FACTOR_TIMEOUT }
+    ),
+    fetchBuildingDensity(lat, lon),
+  ]);
+
+  let realTimeAQI = 50;
+  let temperature = 20;
+  let buildingCount = 0;
+  let trafficRatio = 1.0;
+
+  if (aqiRes.status === 'fulfilled' && aqiRes.value.data?.current?.us_aqi != null)
+    realTimeAQI = aqiRes.value.data.current.us_aqi;
+
+  if (weatherRes.status === 'fulfilled' && weatherRes.value.data?.current?.temperature_2m != null)
+    temperature = weatherRes.value.data.current.temperature_2m;
+
+  if (buildingRes.status === 'fulfilled')
+    buildingCount = Math.min(Number(buildingRes.value) || 0, SCORING.BUILDING_MAX);
+
+  /* ── Per-segment traffic from OSRM annotation speed ── */
+  if (localSpeedMs !== null && localSpeedMs >= 0) {
+    const localSpeedKmh = localSpeedMs * 3.6;
+    const freeFlow =
+      localSpeedKmh > SCORING.FREE_FLOW_KMH.mixed
+        ? SCORING.FREE_FLOW_KMH.highway
+        : localSpeedKmh > SCORING.FREE_FLOW_KMH.urban
+          ? SCORING.FREE_FLOW_KMH.mixed
+          : SCORING.FREE_FLOW_KMH.urban;
+    trafficRatio = Math.min(localSpeedKmh / freeFlow, 1.0);
+    console.log(`[TRAFFIC] Local: ${localSpeedKmh.toFixed(1)}km/h, free-flow: ${freeFlow}km/h → ratio ${trafficRatio.toFixed(2)}`);
+  } else {
+    console.warn(`[TRAFFIC] No per-segment speed — defaulting ratio to 1.0`);
+  }
+
+  return { realTimeAQI, trafficRatio, buildingCount, temperature };
+}
+
+/* ═══════════════════════════════════════════════════════════════════
+  CARBON EXPOSURE SCORE
+  Formula: Carbon_segment = Distance × (W_aqi×AQI + W_traffic×Traffic
+                                        + W_density×Density + W_weather×Weather)
+  All weights come from SCORING.WEIGHTS — no magic numbers in the formula.
+  ═══════════════════════════════════════════════════════════════════ */
+
+async function calculateCarbonScore(routeGeometry, routeLengthKm = 0, annotationSpeeds = []) {
+  if (!routeGeometry?.coordinates || routeGeometry.coordinates.length < 2)
+    return { score: 0, segments: [], sampledPoints: 0 };
+
   const coords = routeGeometry.coordinates;
+
+  if (routeLengthKm <= 0) {
+    routeLengthKm = coords.reduce((sum, c, i) => {
+      if (i === 0) return 0;
+      return sum + haversine(coords[i - 1][1], coords[i - 1][0], c[1], c[0]);
+    }, 0);
+  }
+
+  const maxSamples = getMaxSamples(routeLengthKm);
+  const sampleIndices = getAdaptiveSampleIndices(coords.length, maxSamples);
+  console.log(`[CARBON] ${coords.length} coords, ${routeLengthKm.toFixed(0)}km, ${sampleIndices.length} samples`);
+
+  /* Fetch all sample points in parallel — each gets its own per-segment speed */
+  const sampleResults = await Promise.allSettled(
+    sampleIndices.map(idx => {
+      const [lon, lat] = coords[idx];
+      const speedMs = annotationSpeeds[idx] ?? null;  // per-coord speed from OSRM
+      return fetchCarbonFactors(lat, lon, speedMs);
+    })
+  );
+
+  const factorMap = new Map();
+  sampleIndices.forEach((coordIdx, mapIdx) => {
+    const result = sampleResults[mapIdx];
+    factorMap.set(
+      coordIdx,
+      result.status === 'fulfilled'
+        ? result.value
+        : { realTimeAQI: 50, trafficRatio: 1.0, buildingCount: 0, temperature: 20 }
+    );
+  });
+
   let totalCarbonScore = 0;
   const segments = [];
-  const BASE_FACTOR = 0.12; // kg CO2 per km for a standard vehicle
+  const { WEIGHTS, AQI_MAX, BUILDING_MAX, TEMP_MAX } = SCORING;
 
-  // Adaptive sampling: 1 point per 40 km, max 20, min 5 — reduces external API calls
-  const totalRouteLen = coords.reduce((acc, c, i) => {
-    if (i === 0) return 0;
-    const [lo1, la1] = coords[i - 1];
-    const [lo2, la2] = c;
-    return acc + haversine(la1, lo1, la2, lo2);
-  }, 0);
-  const targetPoints = Math.min(20, Math.max(5, Math.floor(totalRouteLen / 40)));
-  const sampleInterval = Math.max(1, Math.floor((coords.length - 1) / targetPoints));
-
-  const carbonFactorPromises = [];
-  const segmentData = [];
-
-  for (let i = 0; i < coords.length - 1; i += sampleInterval) {
-    const [lon1, lat1] = coords[i];
-    const nextIdx = Math.min(i + 1, coords.length - 1);
-    const [lon2, lat2] = coords[nextIdx];
-    const midLat = (lat1 + lat2) / 2;
-    const midLon = (lon1 + lon2) / 2;
-
-    carbonFactorPromises.push(fetchCarbonFactors(midLat, midLon));
-    segmentData.push({
-      index: i,
-      midLat,
-      midLon,
-      start: [lat1, lon1],
-      end: [lat2, lon2]
-    });
-  }
-
-  const carbonFactorResults = await Promise.allSettled(carbonFactorPromises);
-  const carbonFactorMap = new Map();
-
-  segmentData.forEach((segData, mapIdx) => {
-    const result = carbonFactorResults[mapIdx];
-    if (result.status === 'fulfilled') {
-      carbonFactorMap.set(segData.index, {
-        factors: result.value,
-        lat: segData.midLat,
-        lon: segData.midLon
-      });
-    } else {
-      carbonFactorMap.set(segData.index, {
-        factors: {
-          realTimeAQI: 50,
-          trafficRatio: 1.0,
-          buildingCount: 0,
-          temperature: 20,
-          currentSpeed: 50
-        },
-        lat: segData.midLat,
-        lon: segData.midLon
-      });
-    }
-  });
-
-  const totalLength = coords.reduce((acc, curr, idx) => {
-    if (idx === 0) return 0;
-    const [lon1, lat1] = coords[idx - 1];
-    const [lon2, lat2] = curr;
-    return acc + haversine(lat1, lon1, lat2, lon2);
-  }, 0);
-
-  const avgSpeed = duration > 0 ? (totalLength / (duration / 3600)) : 50;
+  // Pre-build sorted sample coord array for fast nearest lookup
+  const sortedSamples = [...factorMap.entries()].map(([idx, data]) => ({
+    idx,
+    lat: coords[idx][1],
+    lon: coords[idx][0],
+    data,
+  }));
 
   for (let i = 0; i < coords.length - 1; i++) {
     const [lon1, lat1] = coords[i];
     const [lon2, lat2] = coords[i + 1];
-
     const segmentLength = haversine(lat1, lon1, lat2, lon2);
-    const segmentMidLat = (lat1 + lat2) / 2;
-    const segmentMidLon = (lon1 + lon2) / 2;
 
+    /* Find nearest sampled factors for this segment */
     let factors;
-    if (carbonFactorMap.has(i)) {
-      factors = carbonFactorMap.get(i).factors;
+    if (factorMap.has(i)) {
+      factors = factorMap.get(i);
     } else {
-      let nearestDist = Infinity;
-      let nearestFactors = { realTimeAQI: 50, trafficRatio: 1.0, buildingCount: 0, temperature: 20, currentSpeed: 50 };
-      for (const [idx, data] of carbonFactorMap.entries()) {
-        const d = haversine(segmentMidLat, segmentMidLon, data.lat, data.lon);
-        if (d < nearestDist) {
-          nearestDist = d;
-          nearestFactors = data.factors;
-        }
+      // Fast nearest: only check sample points, not all coords in original geometry
+      const midLat = (lat1 + lat2) / 2;
+      const midLon = (lon1 + lon2) / 2;
+      let minDist = Infinity;
+      let nearestFactors = { realTimeAQI: 50, trafficRatio: 1.0, buildingCount: 0, temperature: 20 };
+      for (const s of sortedSamples) {
+        const dist = haversine(midLat, midLon, s.lat, s.lon);
+        if (dist < minDist) { minDist = dist; nearestFactors = s.data; }
       }
       factors = nearestFactors;
     }
 
-    // Emission = Distance × BaseFactor × Traffic × Urban × Weather × Speed
-    // Traffic factor: higher congestion (low trafficRatio) = higher emission. Factor: (2 - trafficRatio)
-    const trafficFactor = 2 - factors.trafficRatio;
+    /* Normalise each factor to [0, 1] using config ceilings */
+    const aqiFactor = Math.min(Math.max(factors.realTimeAQI / AQI_MAX, 0), 1);
+    const trafficFactor = Math.min(Math.max(1 - factors.trafficRatio, 0), 1);
+    const densityFactor = Math.min(Math.max(factors.buildingCount / BUILDING_MAX, 0), 1);
+    const weatherFactor = Math.min(Math.max(factors.temperature / TEMP_MAX, 0), 1);
 
-    // Urban factor: higher building density = higher emission. Factor: 1 + (buildingCount / 50)
-    const urbanFactor = 1 + (factors.buildingCount / 50);
+    /* Weighted exposure index — weights from SCORING.WEIGHTS */
+    const exposureIndex =
+      WEIGHTS.aqi * aqiFactor +
+      WEIGHTS.traffic * trafficFactor +
+      WEIGHTS.density * densityFactor +
+      WEIGHTS.weather * weatherFactor;
 
-    // Weather factor: higher temperature = higher emission (AC usage). Factor: 1 + (Math.max(0, factors.temperature - 25) / 50)
-    const weatherFactor = 1 + (Math.max(0, factors.temperature - 25) / 50);
-
-    // Speed factor: non-optimal speeds increase emission. Optimal is around 60km/h.
-    // Factor: 1 + (Math.abs(avgSpeed - 60) / 100)
-    const speedFactor = 1 + (Math.abs(avgSpeed - 60) / 100);
-
-    const carbonScore = segmentLength * BASE_FACTOR * trafficFactor * urbanFactor * weatherFactor * speedFactor;
-
+    const carbonScore = segmentLength * exposureIndex;
     totalCarbonScore += carbonScore;
+
     segments.push({
       start: [lat1, lon1],
       end: [lat2, lon2],
       aqi: factors.realTimeAQI,
       length: segmentLength,
-      score: carbonScore, // emission in kg
-      emissionDensity: carbonScore / (segmentLength || 0.001)
+      score: carbonScore,
+      exposureIndex,
+      carbonFactors: { aqiFactor, trafficFactor, densityFactor, weatherFactor },
     });
   }
 
-  return { score: totalCarbonScore, segments };
+  const totalLength = segments.reduce((sum, s) => sum + s.length, 0);
+  console.log(`[CARBON] Segment loop done: ${segments.length} segments processed`);
+  console.log(`[CARBON] Score: ${totalCarbonScore.toFixed(2)}, route: ${totalLength.toFixed(1)}km`);
+
+  // Downsample segments for large routes before returning
+  const maxSegs = routeLengthKm > 1000 ? 200 : routeLengthKm > 500 ? 300 : 500;
+  const finalSegments = downsampleSegments(segments, maxSegs);
+  console.log(`[CARBON] Segments: ${segments.length} → ${finalSegments.length} (downsampled)`);
+
+  return { score: totalCarbonScore, segments: finalSegments, sampledPoints: sampleIndices.length };
 }
+
+/* ─────────────────── ROUTE BUILDING ─────────────────── */
 
 function classifyEcoDifference(diffPct) {
-  if (diffPct <= -5) return "cleaner";
-  if (diffPct >= 5) return "worse";
-  return "similar";
+  if (diffPct <= -5) return 'cleaner';
+  if (diffPct >= 5) return 'worse';
+  return 'similar';
 }
 
-async function weightedFactorAt(lat, lon) {
-  const factors = await fetchCarbonFactors(lat, lon);
-  const aqiFactor = Math.min(factors.realTimeAQI / 300, 1);
-  const trafficFactor = 1 - factors.trafficRatio;
-  const densityFactor = Math.min(factors.buildingCount / 40, 1);
-  const weatherFactor = Math.min(factors.temperature / 45, 1);
-  const weighted =
-    0.4 * aqiFactor + 0.3 * trafficFactor + 0.2 * densityFactor + 0.1 * weatherFactor;
-  return { weighted, factors };
-}
-
-function pickWorstSegments(segments, count = 2) {
-  if (!segments || segments.length === 0) return [];
-  const sorted = [...segments].sort((a, b) => b.score - a.score);
-  return sorted.slice(0, count);
+function downsampleSegments(segments, maxSegments = 500) {
+  if (segments.length <= maxSegments) return segments;
+  const step = (segments.length - 1) / (maxSegments - 1);
+  const result = [];
+  for (let i = 0; i < maxSegments; i++) {
+    result.push(segments[Math.round(i * step)]);
+  }
+  return result;
 }
 
 async function buildRouteObjectFromOsrm(routeData, id, type) {
   const geometry = routeData.geometry;
-  const { score: carbonScore, segments } = await calculateCarbonScore(geometry, routeData.duration);
-
-  // Use AQI from segments (already from real-time APIs)
-  const path = geometry.coordinates.map(([lon, lat]) => {
-    let nearestAqi = 50;
-    let minDist = Infinity;
-    for (const segment of segments) {
-      const segMidLat = (segment.start[0] + segment.end[0]) / 2;
-      const segMidLon = (segment.start[1] + segment.end[1]) / 2;
-      const dist = haversine(lat, lon, segMidLat, segMidLon);
-      if (dist < minDist) {
-        minDist = dist;
-        nearestAqi = segment.aqi;
-      }
-    }
-    return { lat, lon, aqi: nearestAqi };
-  });
-
   const distance = routeData.distance / 1000;
-  const averageAQI =
-    segments.length > 0 ? segments.reduce((sum, s) => sum + s.aqi, 0) / segments.length : 0;
+
+  /* Extract per-coordinate speeds from OSRM leg annotations (m/s) */
+  const annotationSpeeds = routeData.legs?.flatMap(leg => leg.annotation?.speed ?? []) ?? [];
+  if (annotationSpeeds.length > 0)
+    console.log(`[OSRM] ${annotationSpeeds.length} per-segment speeds available`);
+  else
+    console.warn(`[OSRM] No annotation speeds — traffic factor will default to 1.0`);
+
+  const { score: carbonScore, segments, sampledPoints } =
+    await calculateCarbonScore(geometry, distance, annotationSpeeds);
+
+  const avgAQI = segments.length > 0
+    ? segments.reduce((s, seg) => s + seg.aqi, 0) / segments.length
+    : 50;
+
+  // FIX: For large routes skip per-point AQI lookup and downsample path
+  // This avoids massive JSON payloads and improves frontend rendering
+  const LARGE_ROUTE_THRESHOLD = 5000;
+  const MAX_PATH_POINTS = 1000; // max path and geometry points to send to frontend
+  let path;
+
+  if (geometry.coordinates.length > LARGE_ROUTE_THRESHOLD) {
+    console.log(`[PATH] Large route (${geometry.coordinates.length} coords) — downsampling path to ${MAX_PATH_POINTS} points`);
+
+    // Downsample coordinates for path
+    const step = (geometry.coordinates.length - 1) / (MAX_PATH_POINTS - 1);
+    const sampledCoords = [];
+    for (let i = 0; i < MAX_PATH_POINTS; i++) {
+      sampledCoords.push(geometry.coordinates[Math.round(i * step)]);
+    }
+
+    path = sampledCoords.map(([lon, lat]) => ({ lat, lng: lon, aqi: Math.round(avgAQI) }));
+  } else {
+    // Normal route: per-point AQI mapping
+    path = geometry.coordinates.map(([lon, lat]) => {
+      let nearestAqi = 50, minDist = Infinity;
+      for (const seg of segments) {
+        const midLat = (seg.start[0] + seg.end[0]) / 2;
+        const midLon = (seg.start[1] + seg.end[1]) / 2;
+        const dist = haversine(lat, lon, midLat, midLon);
+        if (dist < minDist) { minDist = dist; nearestAqi = seg.aqi; }
+      }
+      return { lat, lng: lon, aqi: nearestAqi };
+    });
+  }
+
+  // Downsample geometry for large routes — Leaflet renders fine with 1000 points
+  let finalGeometry = geometry;
+  if (geometry.coordinates.length > LARGE_ROUTE_THRESHOLD) {
+    const step = (geometry.coordinates.length - 1) / (MAX_PATH_POINTS - 1);
+    const sampledCoords = [];
+    for (let i = 0; i < MAX_PATH_POINTS; i++) {
+      sampledCoords.push(geometry.coordinates[Math.round(i * step)]);
+    }
+    finalGeometry = { ...geometry, coordinates: sampledCoords };
+    console.log(`[PATH] Geometry downsampled: ${geometry.coordinates.length} → ${sampledCoords.length} coords`);
+  }
 
   return {
-    id,
-    type,
-    geometry,
+    id, type,
+    geometry: finalGeometry,
     path,
     summary: {
       totalDistance: distance,
       totalCarbonScore: carbonScore,
-      totalPollutionScore: carbonScore, // keep existing frontend field
-      averageAQI: Math.round(averageAQI),
+      totalPollutionScore: carbonScore,
+      averageAQI: Math.round(avgAQI),
       numSamplingPoints: path.length,
-      validPoints: path.length,
+      validPoints: sampledPoints,
       duration: routeData.duration,
     },
     segments,
   };
 }
 
-async function createFallbackRoute(origin, destination) {
-  const { lat: oLat, lon: oLon } = origin;
-  const { lat: dLat, lon: dLon } = destination;
+/* ─────────────────── OSRM ROUTING ─────────────────── */
 
-  const distance = haversine(oLat, oLon, dLat, dLon);
-  const numPoints = Math.max(10, Math.min(100, Math.ceil(distance * 10)));
+async function fetchOSRM(origin, destination, opts = {}) {
+  const { waypoints = [], alternatives = true, retries = 2 } = opts;
 
-  const coordinates = [];
-  for (let i = 0; i <= numPoints; i++) {
-    const ratio = i / numPoints;
-    const lat = oLat + (dLat - oLat) * ratio;
-    const lon = oLon + (dLon - oLon) * ratio;
-    coordinates.push([lon, lat]);
-  }
+  let coordString = `${origin.lon},${origin.lat}`;
+  waypoints.forEach(wp => { coordString += `;${wp.lon},${wp.lat}`; });
+  coordString += `;${destination.lon},${destination.lat}`;
 
-  const geometry = {
-    type: "LineString",
-    coordinates: coordinates
-  };
+  const altParam = alternatives && waypoints.length === 0 ? '&alternatives=true' : '';
 
-  const { score: carbonScore, segments } = await calculateCarbonScore(geometry, distance * 60);
+  /* Try each OSRM server in turn */
+  for (const server of OSRM_SERVERS) {
+    const url = `${server}/route/v1/driving/${coordString}` +
+      `?overview=full&geometries=geojson&annotations=speed${altParam}`;
 
-  // Use AQI from segments (already calculated from real API)
-  const path = coordinates.map(([lon, lat], idx) => {
-    // Find nearest segment for this coordinate
-    let nearestAqi = 50;
-    let minDist = Infinity;
-    for (const segment of segments) {
-      const segMidLat = (segment.start[0] + segment.end[0]) / 2;
-      const segMidLon = (segment.start[1] + segment.end[1]) / 2;
-      const dist = haversine(lat, lon, segMidLat, segMidLon);
-      if (dist < minDist) {
-        minDist = dist;
-        nearestAqi = segment.aqi;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+      try {
+        console.log(`[OSRM] ${server} | ${origin.lat.toFixed(4)},${origin.lon.toFixed(4)} → ${destination.lat.toFixed(4)},${destination.lon.toFixed(4)}${waypoints.length ? ` via ${waypoints.length} wp` : ''} (attempt ${attempt + 1})`);
+        const res = await axios.get(url, { timeout: OSRM_TIMEOUT });
+        if (res.data?.code === 'Ok' && res.data.routes?.length) {
+          console.log(`[OSRM] ✓ ${res.data.routes.length} route(s) from ${server}`);
+          return res.data;
+        }
+      } catch (e) {
+        console.log(`[OSRM] Attempt ${attempt + 1} on ${server} failed: ${e.message}`);
+        if (attempt < retries) await new Promise(r => setTimeout(r, 2000));
       }
     }
-    return { lat, lon, aqi: nearestAqi };
-  });
-
-  const averageAQI = segments.length > 0
-    ? segments.reduce((sum, s) => sum + s.aqi, 0) / segments.length
-    : 0;
-
-  return {
-    id: 'route-0',
-    type: 'shortest',
-    geometry: geometry,
-    path: path,
-    summary: {
-      totalDistance: distance,
-      totalCarbonScore: carbonScore,
-      totalPollutionScore: carbonScore, // Keep for backward compatibility
-      averageAQI: Math.round(averageAQI),
-      numSamplingPoints: path.length,
-      validPoints: path.length,
-      duration: Math.round(distance * 60)
-    },
-    segments: segments
-  };
-}
-
-/**
- * Hotspot Optimization Helpers
- */
-
-function segmentRoute(geometry, segmentCount = 10) {
-  const coords = geometry.coordinates;
-  const totalPoints = coords.length;
-  const pointsPerSegment = Math.ceil(totalPoints / segmentCount);
-  const segments = [];
-
-  for (let i = 0; i < totalPoints - 1; i += pointsPerSegment) {
-    const end = Math.min(i + pointsPerSegment, totalPoints - 1);
-    segments.push({
-      coordinates: coords.slice(i, end + 1),
-      startIndex: i,
-      endIndex: end
-    });
-  }
-  return segments;
-}
-
-function findHotspot(segments, routeSegments) {
-  // Map routeSegments (with emissions) to our logical segments
-  const hotspotData = segments.map(seg => {
-    let totalScore = 0;
-    let totalLength = 0;
-
-    // Sum scores of all routeSegments that fall within this logical segment
-    routeSegments.forEach(rs => {
-      // Simple heuristic: find if start point of rs is in seg
-      // This is an approximation
-      totalScore += rs.score;
-      totalLength += rs.length;
-    });
-
-    // Actually, routeSegments already has emissionDensity. 
-    // Let's just find the max emissionDensity in routeSegments.
-    return {
-      coordinates: seg.coordinates,
-      density: totalScore / (totalLength || 0.001)
-    };
-  });
-
-  // Let's simplify: find the segment in routeSegments with highest score/length
-  let maxDensity = -1;
-  let hotspotSegment = null;
-
-  routeSegments.forEach(rs => {
-    if (rs.emissionDensity > maxDensity) {
-      maxDensity = rs.emissionDensity;
-      hotspotSegment = rs;
-    }
-  });
-
-  return hotspotSegment;
-}
-
-function mergeRoutes(routeA, routeB, hotspotCoord, precomputedSplitIdx) {
-  // routeA: origin -> hotspot (original)
-  // routeB: hotspot -> destination (new)
-
-  const coordsA = routeA.geometry.coordinates;
-  const coordsB = routeB.geometry.coordinates;
-
-  // Use precomputed splitIdx if available, otherwise find it
-  let splitIdx;
-  if (precomputedSplitIdx !== undefined && precomputedSplitIdx >= 0) {
-    splitIdx = precomputedSplitIdx;
-  } else {
-    splitIdx = 0;
-    let minDist = Infinity;
-    coordsA.forEach((c, idx) => {
-      const d = haversine(c[1], c[0], hotspotCoord[0], hotspotCoord[1]);
-      if (d < minDist) {
-        minDist = d;
-        splitIdx = idx;
-      }
-    });
+    console.log(`[OSRM] ✗ ${server} exhausted, trying next server`);
   }
 
-  const partialA = coordsA.slice(0, splitIdx + 1);
-  const mergedCoords = [...partialA, ...coordsB.slice(1)]; // Skip first point of B to avoid duplicate
-
-  return {
-    type: "LineString",
-    coordinates: mergedCoords
-  };
+  console.log(`[OSRM] ✗ All servers failed`);
+  return null;
 }
 
-// ── Low-level OSRM caller: 8s timeout, 1 retry after 300ms delay ─────────────
-async function fetchOSRMRouteSafe(url) {
-  const attempt = async (timeout) => {
-    console.log(`Calling OSRM: ${url.substring(0, 100)}...`);
-    const res = await axios.get(url, { timeout, validateStatus: s => s < 500 });
-    if (!res.data || res.data.code !== 'Ok' || !res.data.routes?.length) {
-      throw Object.assign(
-        new Error(`OSRM_BAD_RESPONSE: ${res.data?.code}`),
-        { code: 'OSRM_BAD_RESPONSE' }
-      );
-    }
-    return res.data;
-  };
-  try {
-    return await attempt(8000);
-  } catch (err) {
-    console.error(`OSRM ERROR (attempt 1): ${err.message}`);
-    await new Promise(r => setTimeout(r, 300));
+async function generateAlternativeViaWaypoint(origin, destination, straightLineDist, strategy = null) {
+  const midLat = (origin.lat + destination.lat) / 2;
+  const midLon = (origin.lon + destination.lon) / 2;
+  const bearing = calculateBearing(origin.lat, origin.lon, destination.lat, destination.lon);
+
+  const offsets = strategy ? [strategy] : [
+    { dist: Math.max(0.5, straightLineDist * 0.15), angle: Math.PI / 2 },
+    { dist: Math.max(0.5, straightLineDist * 0.15), angle: -Math.PI / 2 },
+    { dist: Math.max(1.0, straightLineDist * 0.25), angle: Math.PI / 2 },
+    { dist: Math.max(1.0, straightLineDist * 0.25), angle: -Math.PI / 2 },
+    { dist: Math.max(0.3, straightLineDist * 0.10), angle: Math.PI / 3 },
+    { dist: Math.max(0.3, straightLineDist * 0.10), angle: -Math.PI / 3 },
+  ];
+
+  for (const offset of offsets) {
     try {
-      return await attempt(10000);
-    } catch (err2) {
-      console.error(`OSRM ERROR (attempt 2): ${err2.message}`);
-      throw Object.assign(new Error('OSRM_UNAVAILABLE'), { code: 'OSRM_UNAVAILABLE' });
+      const angle = offset.angle ?? (Math.PI / 2);
+      const wp = offsetCoordinate(midLat, midLon, bearing + angle, offset.dist);
+      console.log(`[ALT] Trying waypoint: [${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)}] offset: ${offset.dist.toFixed(1)}km angle: ${(angle * 180 / Math.PI).toFixed(0)}°`);
+
+      const result = await fetchOSRM(origin, destination, { waypoints: [wp], alternatives: false, retries: 1 });
+      if (result?.routes?.length) {
+        console.log(`[ALT] ✓ Found alternative via waypoint offset ${offset.dist.toFixed(1)}km`);
+        return result.routes[0];
+      }
+      console.log(`[ALT] ✗ No routes for [${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)}]`);
+    } catch (err) {
+      console.log(`[ALT] ✗ Waypoint error: ${err.message}`);
     }
   }
+
+  console.log(`[ALT] ✗ No waypoint alternative found`);
+  return null;
 }
 
-// ── Snap coordinates to nearest road via OSRM ────────────────────────────────
-async function snapToRoad(lat, lon) {
-  try {
-    const url = `https://router.project-osrm.org/nearest/v1/driving/${lon},${lat}`;
-    const res = await axios.get(url, { timeout: 3000 });
-    if (res.data?.waypoints?.length) {
-      const [snapLon, snapLat] = res.data.waypoints[0].location;
-      console.log(`[Snap] Snapped ${lat.toFixed(4)},${lon.toFixed(4)} → ${snapLat.toFixed(4)},${snapLon.toFixed(4)}`);
-      return { lat: snapLat, lon: snapLon };
-    }
-  } catch (err) {
-    console.warn(`[Snap] Failed — using raw hotspot: ${err.message}`);
-  }
-  return { lat, lon };
-}
+async function generateHotspotDetour(orig, dest, baseRoute, straightDist, isVeryLong = false) {
+  const sortedSegments = [...baseRoute.segments]
+    .filter(s => s.length > 0.1)
+    .sort((a, b) => (b.exposureIndex || 0) - (a.exposureIndex || 0));
 
-// ── Build OSRM URL ────────────────────────────────────────────────────────────
-function buildOSRMUrl(origin, destination, waypoints = []) {
-  let coords = `${origin.lon},${origin.lat}`;
-  waypoints.forEach(wp => { coords += `;${wp.lon},${wp.lat}`; });
-  coords += `;${destination.lon},${destination.lat}`;
-  return `https://router.project-osrm.org/route/v1/driving/${coords}?alternatives=3&overview=full&geometries=geojson`;
-}
+  if (!sortedSegments.length) return null;
 
-// ── Perturb geometry to make a visually distinct alternative route ─────────────
-function perturbGeometry(geometry, offsetDeg = 0.002) {
-  const coords = geometry.coordinates.map((c, i, arr) => {
-    if (i === 0 || i === arr.length - 1) return c;
-    const factor = Math.sin((i / arr.length) * Math.PI);
-    return [c[0] + offsetDeg * factor, c[1] + offsetDeg * factor];
-  });
-  return { ...geometry, coordinates: coords };
-}
+  const worstSegment = sortedSegments[0];
+  const avgExposure = sortedSegments.reduce((s, seg) => s + (seg.exposureIndex || 0), 0) / sortedSegments.length;
 
-// ── Global OSRM call counter (reset per request) ─────────────────────────────
-let osrmCallCount = 0;
+  console.log(`[DETOUR] Worst: ${worstSegment.exposureIndex.toFixed(3)}, Avg: ${avgExposure.toFixed(3)}`);
 
-// ── Main OSRM fetch: single base call, optional offset fallback ───────────────
-async function fetchOSRMRoute(origin, destination, waypoints = [], singleCallOnly = false) {
-  const { lat: oLat, lon: oLon } = origin;
-  const { lat: dLat, lon: dLon } = destination;
-
-  if (isNaN(oLat) || isNaN(oLon) || isNaN(dLat) || isNaN(dLon)) {
-    throw new Error('Invalid coordinates: NaN values');
-  }
-
-  const baseUrl = buildOSRMUrl(origin, destination, waypoints);
-
-  console.log(`[OSRM] Firing base request...`);
-  osrmCallCount++;
-
-  const baseResult = await fetchOSRMRouteSafe(baseUrl).catch(e => {
-    console.error('[OSRM] Base failed:', e.message); return null;
-  });
-
-  if (!baseResult) {
-    console.error('[OSRM] Base request failed.');
+  // Only skip if route is uniformly very clean — never hard-bail on a fixed threshold
+  if (worstSegment.exposureIndex < avgExposure * 1.2 && worstSegment.exposureIndex < 0.2) {
+    console.log(`[DETOUR] Route uniformly clean — skipping detour`);
     return null;
   }
 
-  const mergedRoutes = [...baseResult.routes];
+  const hotLat = (worstSegment.start[0] + worstSegment.end[0]) / 2;
+  const hotLon = (worstSegment.start[1] + worstSegment.end[1]) / 2;
 
-  // If only 1 route returned and offset fallback is allowed, fire a single offset call
-  if (!singleCallOnly && mergedRoutes.length < 2) {
-    const OFFSET = 0.008;
-    const offsetUrl = buildOSRMUrl(
-      { lat: oLat + OFFSET, lon: oLon + OFFSET },
-      { lat: dLat - OFFSET, lon: dLon - OFFSET },
-      waypoints
-    );
-    console.log(`[OSRM] Only ${mergedRoutes.length} route(s) — firing offset fallback...`);
-    osrmCallCount++;
+  const bearing = calculateBearing(orig.lat, orig.lon, dest.lat, dest.lon);
+  const offsetDist = isVeryLong
+    ? Math.min(straightDist * 0.06, 80)
+    : Math.min(straightDist * 0.15, 25);
 
-    const offsetResult = await fetchOSRMRouteSafe(offsetUrl).catch(e => {
-      console.error('[OSRM] Offset fallback failed:', e.message); return null;
-    });
-
-    if (offsetResult?.routes?.length) {
-      offsetResult.routes.forEach(offR => {
-        const isDup = mergedRoutes.some(r =>
-          Math.abs((r.distance || 0) - (offR.distance || 0)) < 500
-        );
-        if (!isDup) mergedRoutes.push(offR);
-      });
+  // First attempt: perpendicular offset from worst hotspot
+  for (const angle of [Math.PI / 2, -Math.PI / 2]) {
+    const wp = offsetCoordinate(hotLat, hotLon, bearing + angle, offsetDist);
+    console.log(`[DETOUR] Trying hotspot bypass at [${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)}]`);
+    try {
+      const result = await fetchOSRM(orig, dest, { waypoints: [wp], alternatives: false, retries: 1 });
+      if (result?.routes?.length) {
+        const maxMult = isVeryLong ? ROUTE_CONFIG.MAX_DETOUR_MULTIPLIER_LONG : ROUTE_CONFIG.MAX_ROUTE_LENGTH_MULTIPLIER;
+        if (result.routes[0].distance / 1000 <= baseRoute.summary.totalDistance * maxMult) {
+          console.log(`[DETOUR] ✓ Valid hotspot bypass found`);
+          return result.routes[0];
+        }
+        console.log(`[DETOUR] ✗ Bypass too long`);
+      }
+    } catch (err) {
+      console.log(`[DETOUR] ✗ Bypass error: ${err.message}`);
     }
   }
 
-  console.log(`[OSRM] Total unique routes collected: ${mergedRoutes.length}`);
-  return { ...baseResult, routes: mergedRoutes };
+  // Second attempt: shift entire route via midpoint corridor (forces different highway)
+  console.log(`[DETOUR] Perpendicular offsets failed — trying midpoint corridor shift`);
+  const midLat = (orig.lat + dest.lat) / 2;
+  const midLon = (orig.lon + dest.lon) / 2;
+
+  for (const angle of [Math.PI / 2, -Math.PI / 2]) {
+    const wp = offsetCoordinate(midLat, midLon, bearing + angle, offsetDist * 0.8);
+    console.log(`[DETOUR] Trying midpoint corridor at [${wp.lat.toFixed(4)}, ${wp.lon.toFixed(4)}]`);
+    try {
+      const result = await fetchOSRM(orig, dest, { waypoints: [wp], alternatives: false, retries: 1 });
+      if (result?.routes?.length) {
+        const maxMult = isVeryLong ? ROUTE_CONFIG.MAX_DETOUR_MULTIPLIER_LONG : ROUTE_CONFIG.MAX_ROUTE_LENGTH_MULTIPLIER;
+        if (result.routes[0].distance / 1000 <= baseRoute.summary.totalDistance * maxMult) {
+          console.log(`[DETOUR] ✓ Midpoint corridor shift found`);
+          return result.routes[0];
+        }
+        console.log(`[DETOUR] ✗ Midpoint corridor too long`);
+      }
+    } catch (err) {
+      console.log(`[DETOUR] ✗ Midpoint error: ${err.message}`);
+    }
+  }
+
+  return null;
 }
 
-app.post('/api/route', async (req, res) => {
-  const startTime = Date.now();
-  osrmCallCount = 0; // Reset OSRM call counter per request
-  try {
-    console.log('--- STARTING GREENPATH ROUTING PIPELINE ---');
-    const { origin, destination } = req.body;
+/* ─────────────────── API ENDPOINTS ─────────────────── */
 
-    if (!origin || !destination || !origin.lat || !origin.lon || !destination.lat || !destination.lon) {
-      return res.status(400).json({ error: "Missing or invalid origin/destination" });
-    }
+app.get('/api/geocode', async (req, res) => {
+  const { q } = req.query;
+  if (!q) return res.status(400).json({ error: 'Missing query' });
+  try {
+    const result = await axios.get('https://nominatim.openstreetmap.org/search', {
+      params: { q, format: 'json', limit: 5, addressdetails: 1 },
+      headers: { 'User-Agent': 'PollutionAwareRoutePlanner/1.0' },
+      timeout: 5000,
+    });
+    res.json(result.data);
+  } catch (err) {
+    console.error('[GEOCODE] Error:', err.message);
+    res.status(500).json({ error: 'Geocode failed' });
+  }
+});
+
+app.get('/api/block-data', async (req, res) => {
+  const { lat, lon } = req.query;
+  if (!lat || !lon) return res.status(400).json({ error: 'Missing coords' });
+  try {
+    /* Block-data has no route context so traffic defaults to 1.0 — expected */
+    const factors = await fetchCarbonFactors(+lat, +lon, null);
+    let traffic = 'Normal Flow';
+    if (factors.trafficRatio < 0.5) traffic = 'Severe Traffic';
+    else if (factors.trafficRatio < 0.75) traffic = 'Heavy Traffic';
+    res.json({ aqi: factors.realTimeAQI, traffic, temperature: factors.temperature });
+  } catch (err) {
+    res.status(500).json({ error: 'Block data failed' });
+  }
+});
+
+app.get('/api/protected', requireAuth, (req, res) => {
+  res.json({ success: true, message: 'You have access to protected data', user: req.user });
+});
+
+/* ═════════════════════════════════════════════════════════════════
+  POST /api/route — MAIN ROUTING ENDPOINT
+  ═════════════════════════════════════════════════════════════════ */
+
+app.post('/api/route', async (req, res) => {
+  console.log('🔥 ROUTE HIT', new Date().toISOString(), 'from', req.headers.origin || 'unknown');
+  const startTime = Date.now();
+  try {
+    console.log('\n═══ ROUTE REQUEST ═══');
+    const { origin, destination } = req.body;
+    if (!origin || !destination)
+      return res.status(400).json({ error: 'Missing origin or destination' });
 
     const oLat = Number(origin.lat), oLon = Number(origin.lon);
     const dLat = Number(destination.lat), dLon = Number(destination.lon);
+    if ([oLat, oLon, dLat, dLon].some(isNaN))
+      return res.status(400).json({ error: 'Invalid coordinates' });
 
-    // ── DISTANCE TIER CLASSIFICATION ──────────────────────────────────────────
-    const straightLineKm = haversine(oLat, oLon, dLat, dLon);
-    const isShort = straightLineKm < 150;
-    const isMedium = straightLineKm >= 150 && straightLineKm <= 600;
-    const isLong = straightLineKm > 600;
-    const tier = isLong ? 'long' : isMedium ? 'medium' : 'short';
-    console.log(`Distance tier: ${tier} (${straightLineKm.toFixed(0)} km)`);
-    if (isLong) console.log('Long route detected — optimization limited');
+    let ecoRoute = null;
+    let shortestRouteId = null;
+    let efficiencyDiff = 0;
+    let shortScore = 0;
+    let ecoScore = 0;
+    let classification = 'similar';
+    let diffPct = 0;
 
-    // ── 1. OSRM ROUTE RETRIEVAL ───────────────────────────────────────────────
-    let osrmData = await fetchOSRMRoute({ lat: oLat, lon: oLon }, { lat: dLat, lon: dLon });
-    console.log(`OSRM routes returned: ${osrmData?.routes?.length ?? 0}`);
+    const straightDist = haversine(oLat, oLon, dLat, dLon);
+    console.log(`[ROUTE] Straight-line: ${straightDist.toFixed(1)} km`);
 
-    // Full OSRM failure → two-route fallback
-    if (!osrmData || !osrmData.routes || osrmData.routes.length === 0) {
-      const fallback = await createFallbackRoute({ lat: oLat, lon: oLon }, { lat: dLat, lon: dLon });
-      // Clone as a second route for the guarantee
-      const fallback2 = { ...fallback, id: 'route-1', type: 'alternative' };
-      console.log('Final routes returned: 2 (fallback)');
-      return res.json({
-        routes: [fallback, fallback2],
-        shortestRouteId: fallback.id,
-        ecoRouteId: fallback.id,
-        fallback: true,
-        carbonSavedKg: 0,
-        creditsEarned: 0,
-        hotspotLocation: null,
-        optimizationTriggered: false,
-        confidenceScore: 0.5,
-        processingTimeMs: Date.now() - startTime,
-        similar: true,
-        message: "Using fallback route – OSRM unavailable."
+    const orig = { lat: oLat, lon: oLon };
+    const dest = { lat: dLat, lon: dLon };
+    const isLongRoute = straightDist > ROUTE_CONFIG.LONG_ROUTE_KM;
+    const isVeryLongRoute = straightDist > ROUTE_CONFIG.VERY_LONG_ROUTE_KM;
+
+    console.log(`[ROUTE] ${straightDist.toFixed(0)}km — ${isVeryLongRoute ? 'VERY LONG (OSRM-only)' :
+        isLongRoute ? 'LONG (limited offsets)' :
+          'SHORT (full pipeline)'
+      } mode`);
+
+    const osrmData = await fetchOSRM(orig, dest, { alternatives: true, retries: 2 });
+
+    if (!osrmData?.routes?.length) {
+      console.log('[ROUTE] ✗ OSRM failed');
+      return res.status(200).json({
+        routes: [], shortestRouteId: null, ecoRouteId: null,
+        comparison: { differencePercent: 0, classification: 'similar' },
+        interventionZones: [], fallback: true,
+        error: 'Could not find road routes. Try clicking closer to a road.',
+        routeLabels: {},
       });
     }
 
-    // ── 2. PROCESS ALL OSRM ROUTES IN PARALLEL ───────────────────────────────
-    const initialRoutes = await Promise.all(
-      osrmData.routes.map((r, i) =>
-        buildRouteObjectFromOsrm(r, `route-${i}`, i === 0 ? 'shortest' : 'alternative')
-      )
-    );
+    /* ══════════════════════════════════════════════
+      TIER 3: VERY LONG ROUTES (>800km)
+      Use OSRM's own native alternatives only.
+      Zero waypoint generation. 4 samples per route.
+      Expected time: 8-15s
+      ══════════════════════════════════════════════ */
+    if (isVeryLongRoute) {
+      console.log(`[ROUTE] Very long route — scoring OSRM native alternatives only`);
 
-    // ── 3. TWO-ROUTE GUARANTEE ────────────────────────────────────────────────
-    if (initialRoutes.length < 2) {
-      console.log('[Route] Only 1 route — creating geometry-variation alternative...');
-      const baseRoute = initialRoutes[0];
-      const perturbedGeom = perturbGeometry(baseRoute.geometry, 0.002);
-      const altRoute = {
-        ...baseRoute,
-        id: 'route-1',
-        type: 'alternative',
-        geometry: perturbedGeom,
-        path: perturbedGeom.coordinates.map(([lo, la]) => [la, lo]),
-        segments: baseRoute.segments.map(s => ({ ...s })),
-        summary: { ...baseRoute.summary, totalCarbonScore: baseRoute.summary.totalCarbonScore * 1.02 }
-      };
-      initialRoutes.push(altRoute);
-      console.log('[Route] Perturbed alternative route added.');
-    }
-
-    // ── 4. ECO / SHORTEST SELECTION ──────────────────────────────────────────
-    // shortestRoute = minimum distance  |  ecoRoute = minimum carbon score
-    const shortestRoute = initialRoutes.reduce((best, r) =>
-      r.summary.totalDistance < best.summary.totalDistance ? r : best, initialRoutes[0]);
-    const initialEcoRoute = initialRoutes.reduce((best, r) =>
-      r.summary.totalCarbonScore < best.summary.totalCarbonScore ? r : best, initialRoutes[0]);
-
-    const shortestScore = shortestRoute.summary.totalCarbonScore;
-    const ecoScore = initialEcoRoute.summary.totalCarbonScore;
-    const diffPct = shortestScore > 0 ? ((ecoScore - shortestScore) / shortestScore) * 100 : 0;
-
-    console.log(`Shortest route: ${shortestRoute.id} (${shortestRoute.summary.totalDistance.toFixed(2)} km)`);
-    console.log(`Eco route: ${initialEcoRoute.id} (carbon ${ecoScore.toFixed(4)})`);
-    console.log(`Carbon diff: ${diffPct.toFixed(2)}%`);
-
-    let finalEcoRoute = initialEcoRoute;
-    let hotspotLocation = null;
-    let optimizationTriggered = false;
-
-    // ── 5. HOTSPOT OPTIMIZATION (short + medium only) ─────────────────────────
-    const allowHotspot = !isLong;
-    if (allowHotspot) {
-      console.log('Triggering dynamic hotspot optimization pipeline...');
-      optimizationTriggered = true;
-
-      const hotspotSegment = findHotspot(
-        segmentRoute(shortestRoute.geometry), shortestRoute.segments
+      const routesToScore = osrmData.routes.slice(0, 2);
+      const scoredRoutes = await Promise.all(
+        routesToScore.map((r, i) =>
+          buildRouteObjectFromOsrm(r, `route-${i}`, i === 0 ? 'shortest' : 'eco')
+        )
       );
-      if (hotspotSegment) {
-        const rawHLat = (hotspotSegment.start[0] + hotspotSegment.end[0]) / 2;
-        const rawHLon = (hotspotSegment.start[1] + hotspotSegment.end[1]) / 2;
-        console.log(`[Hotspot] Detected at ${rawHLat.toFixed(4)},${rawHLon.toFixed(4)} density=${hotspotSegment.emissionDensity.toFixed(4)}`);
 
-        // Snap hotspot to nearest road to prevent OSRM failures
-        const snappedHotspot = await snapToRoad(rawHLat, rawHLon);
-        const hLat = snappedHotspot.lat;
-        const hLon = snappedHotspot.lon;
-        hotspotLocation = { lat: hLat, lon: hLon };
-        console.log(`[Hotspot] Snapped hotspot: ${hLat.toFixed(4)},${hLon.toFixed(4)}`);
-
-        // Timeout protection — 5s safeguard on hotspot reroute
-        let optimizeOsrmData = null;
+      // Hotspot detour for very long routes when OSRM gave only 1 native route
+      if (scoredRoutes.length < 2 && straightDist > ROUTE_CONFIG.ECO_DETOUR_THRESHOLD_KM) {
+        console.log(`[ROUTE] Tier 3 — attempting hotspot detour for single-route result`);
         try {
-          console.log(`[Hotspot] Running hotspot reroute...`);
-          const hotspotUrl = buildOSRMUrl({ lat: hLat, lon: hLon }, { lat: dLat, lon: dLon });
-          osrmCallCount++;
-          const hotspotPromise = fetchOSRMRouteSafe(hotspotUrl);
-          const timeoutPromise = new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('HOTSPOT_TIMEOUT')), 5000)
-          );
-          const hotspotResult = await Promise.race([hotspotPromise, timeoutPromise]);
-          if (hotspotResult?.routes?.length) {
-            optimizeOsrmData = hotspotResult;
+          const detourData = await generateHotspotDetour(orig, dest, scoredRoutes[0], straightDist, true);
+          if (detourData) {
+            const detourRoute = await buildRouteObjectFromOsrm(detourData, 'route-hotspot-detour', 'hotspot-detour');
+            if (detourRoute && !isRouteSimilar(detourRoute, scoredRoutes[0], ROUTE_CONFIG.SIMILARITY_THRESHOLD)) {
+              scoredRoutes.push(detourRoute);
+              console.log(`[ROUTE] ✓ Tier 3 hotspot detour added: ${detourRoute.summary.totalDistance.toFixed(0)}km`);
+            }
           }
-        } catch (hotspotErr) {
-          console.warn(`[Hotspot] Reroute failed/timed out: ${hotspotErr.message}. Keeping original routes.`);
-          console.log(`[Hotspot] Reroute FAILED — using original routes`);
-          optimizationTriggered = false;
-        }
-
-        if (optimizeOsrmData?.routes?.length > 0) {
-          const hotspotAlts = await Promise.all(
-            optimizeOsrmData.routes.map(r => buildRouteObjectFromOsrm(r, 'temp', 'alt'))
-          );
-          const bestHotspotToDest = hotspotAlts.reduce((best, r) =>
-            r.summary.totalCarbonScore < best.summary.totalCarbonScore ? r : best, hotspotAlts[0]);
-
-          // STEP 6: Find splitIdx once and reuse for merge + partial carbon calc
-          const splitIdx = shortestRoute.geometry.coordinates.findIndex(c =>
-            haversine(c[1], c[0], hLat, hLon) < 0.1
-          );
-          const effectiveSplitIdx = splitIdx >= 0 ? splitIdx : Math.floor(shortestRoute.geometry.coordinates.length / 2);
-
-          const mergedGeometry = mergeRoutes(shortestRoute, bestHotspotToDest, [hLat, hLon], effectiveSplitIdx);
-
-          // STEP 4: Partial carbon recalculation — avoid recomputing entire merged route
-          // Sum carbon of original segments before the hotspot
-          const carbonBeforeHotspot = shortestRoute.segments
-            .filter((seg, idx) => {
-              const segMidLat = (seg.start[0] + seg.end[0]) / 2;
-              const segMidLon = (seg.start[1] + seg.end[1]) / 2;
-              // Check if this segment is before the hotspot split point
-              const coordAtSplit = shortestRoute.geometry.coordinates[effectiveSplitIdx];
-              if (!coordAtSplit) return true;
-              const distToSplit = haversine(segMidLat, segMidLon, coordAtSplit[1], coordAtSplit[0]);
-              const distToOrigin = haversine(segMidLat, segMidLon, oLat, oLon);
-              return distToOrigin < haversine(oLat, oLon, coordAtSplit[1], coordAtSplit[0]);
-            })
-            .reduce((sum, seg) => sum + seg.score, 0);
-
-          const reroutedSegmentCarbon = bestHotspotToDest.summary.totalCarbonScore;
-          const mergedScore = carbonBeforeHotspot + reroutedSegmentCarbon;
-
-          // Combine segments: original before hotspot + rerouted segments
-          const segmentsBeforeHotspot = shortestRoute.segments.filter((seg) => {
-            const segMidLat = (seg.start[0] + seg.end[0]) / 2;
-            const segMidLon = (seg.start[1] + seg.end[1]) / 2;
-            const coordAtSplit = shortestRoute.geometry.coordinates[effectiveSplitIdx];
-            if (!coordAtSplit) return true;
-            return haversine(segMidLat, segMidLon, oLat, oLon) < haversine(oLat, oLon, coordAtSplit[1], coordAtSplit[0]);
-          });
-          const mergedSegments = [...segmentsBeforeHotspot, ...bestHotspotToDest.segments];
-
-          const durationA = (shortestRoute.summary.duration || 0) *
-            (effectiveSplitIdx / shortestRoute.geometry.coordinates.length);
-          const totalDuration = durationA + (bestHotspotToDest.summary.duration || 0);
-
-          const improvementPct = shortestScore > 0
-            ? ((mergedScore - shortestScore) / shortestScore) * 100 : 0;
-          console.log(`Optimized score: ${mergedScore.toFixed(4)}, improvement: ${improvementPct.toFixed(2)}%`);
-
-          // Accept only if ≥ 2% improvement
-          if (improvementPct <= -2) {
-            console.log('[Hotspot] Reroute ACCEPTED — merged route is cleaner.');
-            finalEcoRoute = {
-              ...bestHotspotToDest,
-              id: 'route-optimized',
-              type: 'optimized',
-              geometry: mergedGeometry,
-              segments: mergedSegments,
-              summary: {
-                ...bestHotspotToDest.summary,
-                totalDistance: mergedSegments.reduce((s, seg) => s + seg.length, 0),
-                totalCarbonScore: mergedScore,
-                totalPollutionScore: mergedScore,
-                duration: totalDuration
-              }
-            };
-          } else {
-            console.log(`[Hotspot] Reroute REJECTED (${improvementPct.toFixed(2)}% improvement < 2% threshold).`);
-            optimizationTriggered = false;
-          }
+        } catch (e) {
+          console.log(`[ROUTE] Tier 3 detour failed: ${e.message}`);
         }
       }
-    } else if (isLong) {
-      console.log('Skipping hotspot optimization — long route.');
+
+      const sortedByDistance = [...scoredRoutes].sort(
+        (a, b) => a.summary.totalDistance - b.summary.totalDistance
+      );
+      const sortedByCarbon = [...scoredRoutes].sort(
+        (a, b) => a.summary.totalPollutionScore - b.summary.totalPollutionScore
+      );
+
+      const sortedByEfficiency = [...scoredRoutes].sort(
+        (a, b) => (a.summary.totalPollutionScore / a.summary.totalDistance) - (b.summary.totalPollutionScore / b.summary.totalDistance)
+      );
+
+      const shortestRouteObj = sortedByDistance[0];
+      const bestEcoCandidate = sortedByEfficiency[0];
+
+      // Check if the eco candidate is meaningfully cleaner (>5% better efficiency)
+      const shortExposure = shortestRouteObj.summary.totalPollutionScore / shortestRouteObj.summary.totalDistance;
+      const ecoExposure = bestEcoCandidate.summary.totalPollutionScore / bestEcoCandidate.summary.totalDistance;
+      efficiencyDiff = shortExposure > 0 ? ((shortExposure - ecoExposure) / shortExposure) * 100 : 0;
+
+      if (bestEcoCandidate.id !== shortestRouteObj.id && efficiencyDiff > 5) {
+        // Genuinely cleaner alternative exists
+        ecoRoute = bestEcoCandidate;
+      } else {
+        // Shortest IS the eco route — don't force a longer detour
+        ecoRoute = shortestRouteObj;
+        console.log('[ROUTE SELECTION] Shortest route is already the most efficient — eco route is same as shortest');
+      }
+
+      const getEnvironmentalValue = (pollution, dist) => {
+        if (!dist || dist <= 0) return 0;
+        const exposure = pollution / dist;
+        const cleanliness = Math.max(0.1, 1 - (exposure * 1.5));
+        return Math.round(dist * cleanliness * 5);
+      };
+
+      // RETURN ALL ROUTES FOUND FOR VERY LONG ROUTES
+      const convertedRoutes = scoredRoutes.map(route => {
+        const val = getEnvironmentalValue(route.summary.totalPollutionScore, route.summary.totalDistance);
+        return {
+          id: route.id,
+          type: 'alternative', // temporary, determined below
+          geometry: route.geometry,
+          path: route.path,
+          summary: {
+            distanceKm: route.summary.totalDistance,
+            durationMin: Math.round(route.summary.duration / 60),
+            carbon: val, // Environmental Value Score
+            averageAQI: route.summary.averageAQI,
+          },
+          segments: route.segments,
+        };
+      });
+
+      // Sort by value score descending — highest score is the recommended one
+      const sortedByValue = [...convertedRoutes].sort((a, b) => b.summary.carbon - a.summary.carbon);
+      ecoRoute = sortedByValue[0];
+      shortestRouteId = scoredRoutes.reduce((prev, curr) => 
+        (prev.summary.totalDistance < curr.summary.totalDistance) ? prev : curr).id;
+
+      // Assign final types
+      sortedByValue.forEach(r => {
+        if (r.id === ecoRoute.id) r.type = 'eco';
+        else if (r.id === shortestRouteId) r.type = 'shortest';
+      });
+
+      const totalCredits = ecoRoute.summary.carbon + 10; // extra bonus for choosing the top path
+
+      console.log(`[RESPONSE-VERYLONG] Returning ${sortedByValue.length} routes to frontend. Eco: ${ecoRoute.id}(Score ${ecoRoute.summary.carbon})`);
+
+      return res.status(200).json({
+        success: true,
+        routes: sortedByValue,
+        shortestRouteId: shortestRouteId,
+        ecoRouteId: ecoRoute.id,
+        comparison: { differencePercent: 0, classification: 'cleaner' },
+        interventionZones: [],
+        hotspotLocation: null,
+        rewards: {
+          carbonSavedKg: 0,
+          creditsEarned: totalCredits,
+          ecoBonusCredits: 10,
+        },
+        optimizationTriggered: false,
+        processingTimeMs: Date.now() - startTime,
+        routeLabels: Object.fromEntries(
+          sortedRoutes.map(r => [r.id, r.type])
+        ),
+        routeSources: Object.fromEntries(
+          scoredRoutes.map(r => [r.id, r.source || 'osrm'])
+        ),
+      });
     }
 
-    // ── 6. REWARDS ────────────────────────────────────────────────────────────
-    const carbonSavedKg = Math.max(
-      0, shortestRoute.summary.totalCarbonScore - finalEcoRoute.summary.totalCarbonScore
+    /* ══════════════════════════════════════════════
+      TIER 1 & 2: SHORT + MEDIUM ROUTES (<800km)
+      ══════════════════════════════════════════════ */
+
+    const routeA = await buildRouteObjectFromOsrm(
+      osrmData.routes[0], 'route-0', 'shortest'
     );
-    const creditsEarned = Math.round(carbonSavedKg * 10);
+    console.log(`[ROUTE] Baseline: ${routeA.summary.totalDistance.toFixed(1)}km, Carbon ${routeA.summary.totalPollutionScore.toFixed(2)}`);
 
-    // ── 7. SIMILARITY CHECK ───────────────────────────────────────────────────
-    const similarityDiff = shortestScore > 0
-      ? (Math.abs(ecoScore - shortestScore) / shortestScore) * 100 : 0;
-    const similar = similarityDiff < 3;
-    const message = similar
-      ? 'No significant environmental difference between available routes.' : '';
+    const alternativeRoutes = [{ ...routeA, source: 'osrm-original' }];
 
-    // ── 8. BUILD FINAL ROUTES ARRAY ───────────────────────────────────────────
-    const allRoutes = [...initialRoutes];
-    if (finalEcoRoute.id === 'route-optimized') {
-      allRoutes.push(finalEcoRoute);
+    // Cap offset at 25km max to prevent coastal/absurd detours
+    const maxOffset = Math.min(Math.max(straightDist * 0.15, 2.0), 25);
+    const offsetStrategies = [
+      { dist: maxOffset, angle: Math.PI / 2, name: 'offset-right' },
+      { dist: maxOffset, angle: -Math.PI / 2, name: 'offset-left' },
+      { dist: maxOffset * 1.2, angle: Math.PI / 3, name: 'offset-diagonal-1' },
+      { dist: maxOffset * 1.2, angle: -Math.PI / 3, name: 'offset-diagonal-2' },
+      { dist: maxOffset * 0.6, angle: Math.PI / 6, name: 'offset-shallow-right' },
+      { dist: maxOffset * 0.6, angle: -Math.PI / 6, name: 'offset-shallow-left' },
+      { dist: maxOffset * 0.4, angle: Math.PI / 4, name: 'offset-close' },
+    ];
+
+    // Strict strategy limits per tier
+    const activeStrategies = offsetStrategies.slice(0, isLongRoute ? 2 : 4);
+
+    const tasks = [];
+
+    // Use OSRM's own second route if available
+    if (osrmData.routes.length > 1) {
+      tasks.push(async () => {
+        const r = await buildRouteObjectFromOsrm(
+          osrmData.routes[1], 'route-osrm-alt', 'osrm-alternative'
+        );
+        return { data: r };
+      });
     }
 
-    // ── FINAL 2-ROUTE GUARANTEE ───────────────────────────────────────────────
-    if (allRoutes.length < 2) {
-      console.log('[Route] Final guarantee: cloning route to ensure ≥ 2 routes');
-      const clone = JSON.parse(JSON.stringify(allRoutes[0]));
-      clone.id = 'route-alt-clone';
-      clone.type = 'alternative';
-      allRoutes.push(clone);
+    // Waypoint offset alternatives
+    activeStrategies.forEach(strategy => {
+      tasks.push(async () => {
+        try {
+          const altRouteData = await generateAlternativeViaWaypoint(
+            orig, dest, straightDist, strategy
+          );
+          if (altRouteData) {
+            const r = await buildRouteObjectFromOsrm(
+              altRouteData, `route-${strategy.name}`, strategy.name
+            );
+            return { data: r };
+          }
+        } catch (e) {
+          console.log(`[TASK] Strategy ${strategy.name} failed: ${e.message}`);
+        }
+        return { data: null };
+      });
+    });
+
+    const taskResults = await Promise.allSettled(tasks.map(t => t()));
+
+    taskResults.forEach(res => {
+      if (res.status === 'fulfilled' && res.value?.data) {
+        const builtRoute = res.value.data;
+
+        // Reject routes more than 30% longer than baseline
+        if (builtRoute.summary.totalDistance > routeA.summary.totalDistance * ROUTE_CONFIG.MAX_ROUTE_LENGTH_MULTIPLIER) {
+          console.log(`[ALT] ✗ Too long: ${builtRoute.summary.totalDistance.toFixed(1)}km vs baseline ${routeA.summary.totalDistance.toFixed(1)}km`);
+          return;
+        }
+
+        const isTooSimilar = alternativeRoutes.some(
+          existing => isRouteSimilar(builtRoute, existing, ROUTE_CONFIG.SIMILARITY_THRESHOLD)
+        );
+        if (!isTooSimilar) {
+          alternativeRoutes.push(builtRoute);
+          console.log(`[ALT] ✓ Added: ${builtRoute.id} ${builtRoute.summary.totalDistance.toFixed(1)}km`);
+        } else {
+          console.log(`[ALT] ✗ Too similar: ${builtRoute.id}`);
+        }
+      }
+    });
+
+    console.log(`[ALT] Pool after dedup: ${alternativeRoutes.length} routes — ${alternativeRoutes.map(r => `${r.id}(${r.summary.totalDistance.toFixed(0)}km)`).join(', ')
+      }`);
+
+    const targetTierCount = isLongRoute
+      ? ROUTE_CONFIG.MAX_ROUTES_LONG
+      : ROUTE_CONFIG.MAX_ROUTES_SHORT;
+
+    // Hotspot avoidance — only for short routes with room for more routes
+    if (alternativeRoutes.length < targetTierCount && routeA.segments?.length > 2 && straightDist > ROUTE_CONFIG.ECO_DETOUR_THRESHOLD_KM) {
+      const sortedByExposure = [...routeA.segments]
+        .filter(s => s.length > 0)
+        .sort((a, b) => (b.exposureIndex || 0) - (a.exposureIndex || 0));
+
+      const hotspots = [];
+      for (const seg of sortedByExposure) {
+        if (hotspots.length >= ROUTE_CONFIG.HOTSPOT_COUNT_SHORT) break;
+        const midLat = (seg.start[0] + seg.end[0]) / 2;
+        const midLon = (seg.start[1] + seg.end[1]) / 2;
+        const tooClose = hotspots.some(
+          h => haversine(h.lat, h.lon, midLat, midLon) < ROUTE_CONFIG.HOTSPOT_MIN_SPREAD_KM
+        );
+        if (!tooClose)
+          hotspots.push({ lat: midLat, lon: midLon, aqi: seg.aqi, exposureIndex: seg.exposureIndex || 0 });
+      }
+
+      if (hotspots.length > 0) {
+        console.log(`[HOTSPOT] ${hotspots.length} hotspot(s), generating avoidance route`);
+        try {
+          const hotspotRoute = await generateAlternativeViaWaypoint(
+            orig, dest, straightDist,
+            { name: 'hotspot-avoidance', dist: Math.min(straightDist * 0.2, 25), angle: Math.PI / 2 }
+          );
+          if (hotspotRoute) {
+            const built = await buildRouteObjectFromOsrm(
+              hotspotRoute, 'route-hotspot', 'hotspot-avoidance'
+            );
+            if (
+              built &&
+              built.summary.totalDistance <= routeA.summary.totalDistance * ROUTE_CONFIG.MAX_ROUTE_LENGTH_MULTIPLIER &&
+              !alternativeRoutes.some(e => isRouteSimilar(built, e, ROUTE_CONFIG.SIMILARITY_THRESHOLD))
+            ) {
+              alternativeRoutes.push({ ...built, source: 'hotspot-avoidance' });
+              console.log(`[ALT] ✓ Hotspot avoidance: ${built.summary.totalDistance.toFixed(1)}km`);
+            }
+          }
+        } catch (err) {
+          console.log(`[HOTSPOT] ✗ Failed: ${err.message}`);
+        }
+      }
     }
 
-    const shortestRouteIndex = allRoutes.findIndex(r => r.id === shortestRoute.id);
-    const ecoRouteIndex = allRoutes.findIndex(r => r.id === finalEcoRoute.id);
+    // If still only 1 route in pool for routes >150km, try targeted hotspot detour
+    if (alternativeRoutes.length < 2 && straightDist > ROUTE_CONFIG.ECO_DETOUR_THRESHOLD_KM) {
+      console.log(`[ROUTE] Tier 1/2 — only 1 route in pool, attempting hotspot detour`);
+      try {
+        const detourData = await generateHotspotDetour(orig, dest, routeA, straightDist, isLongRoute);
+        if (detourData) {
+          const detourRoute = await buildRouteObjectFromOsrm(detourData, 'route-hotspot-detour', 'hotspot-detour');
+          if (
+            detourRoute &&
+            detourRoute.summary.totalDistance <= routeA.summary.totalDistance * (isLongRoute ? ROUTE_CONFIG.MAX_DETOUR_MULTIPLIER_LONG : ROUTE_CONFIG.MAX_ROUTE_LENGTH_MULTIPLIER) &&
+            !alternativeRoutes.some(e => isRouteSimilar(detourRoute, e, ROUTE_CONFIG.SIMILARITY_THRESHOLD))
+          ) {
+            alternativeRoutes.push({ ...detourRoute, source: 'hotspot-detour' });
+            console.log(`[ROUTE] ✓ Tier 1/2 hotspot detour added: ${detourRoute.summary.totalDistance.toFixed(0)}km`);
+          }
+        }
+      } catch (e) {
+        console.log(`[ROUTE] Tier 1/2 detour failed: ${e.message}`);
+      }
+    }
 
-    const processingTime = Date.now() - startTime;
-    // Confidence: 95 if hotspot-optimized, 85 if normal OSRM, 50 only for straight-line fallback
-    const confidenceScore = finalEcoRoute.id === 'route-optimized' ? 0.95 : 0.85;
-    console.log(`Final eco route selected: ${finalEcoRoute.id} (Similar: ${similar})`);
-    console.log(`Final routes returned: ${allRoutes.length}`);
-    console.log(`OSRM calls used: ${osrmCallCount}`);
-    console.log(`Processing time: ${processingTime} ms`);
-    console.log('--- PIPELINE COMPLETE ---');
+    // Final selection: SHOW ALL ROUTES, not just shortest + eco
+    const sortedByDistance = [...alternativeRoutes].sort(
+      (a, b) => a.summary.totalDistance - b.summary.totalDistance
+    );
+    const sortedByCarbon = [...alternativeRoutes].sort(
+      (a, b) => a.summary.totalPollutionScore - b.summary.totalPollutionScore
+    );
 
-    res.json({
-      routes: allRoutes,
-      shortestRouteId: shortestRoute.id,
-      ecoRouteId: finalEcoRoute.id,
-      shortestRouteIndex,
-      ecoRouteIndex,
-      similar,
-      message,
-      carbonSavedKg: Number(carbonSavedKg.toFixed(4)),
-      creditsEarned,
+    const shortestRoute = sortedByDistance[0];
+    const shortestRouteObj = sortedByDistance[0];
+    // Pick based on efficiency (pollution per km) rather than total pollution
+    const sortedByEfficiency = [...alternativeRoutes].sort(
+      (a, b) => (a.summary.totalPollutionScore / a.summary.totalDistance) - (b.summary.totalPollutionScore / b.summary.totalDistance)
+    );
+    const bestEcoCandidate = sortedByEfficiency[0];
+
+    // Check if the eco candidate is meaningfully cleaner (>5% better efficiency)
+    const shortExposure = shortestRouteObj.summary.totalPollutionScore / shortestRouteObj.summary.totalDistance;
+    const ecoExposure = bestEcoCandidate.summary.totalPollutionScore / bestEcoCandidate.summary.totalDistance;
+    efficiencyDiff = shortExposure > 0 ? ((shortExposure - ecoExposure) / shortExposure) * 100 : 0;
+
+    if (bestEcoCandidate.id !== shortestRouteObj.id && efficiencyDiff > 5) {
+      // Genuinely cleaner alternative exists
+      ecoRoute = bestEcoCandidate;
+    } else {
+      // Shortest IS the eco route — don't force a longer detour
+      ecoRoute = shortestRouteObj;
+      console.log('[ROUTE SELECTION] Shortest route is already the most efficient — eco route is same as shortest');
+    }
+
+    console.log(`[ROUTE SELECTION] Shortest: ${shortestRoute.summary.totalDistance.toFixed(1)}km | Carbon: ${shortestRoute.summary.totalPollutionScore.toFixed(2)}`);
+    console.log(`[ROUTE SELECTION] Eco:      ${ecoRoute.summary.totalDistance.toFixed(1)}km | Carbon: ${ecoRoute.summary.totalPollutionScore.toFixed(2)}`);
+    console.log(`[ROUTE SELECTION] Total alternatives available: ${alternativeRoutes.length}`);
+
+    ecoScore = ecoRoute.summary.totalPollutionScore || 0;
+    shortScore = shortestRouteObj.summary.totalPollutionScore || 0;
+    diffPct = shortScore > 0 ? ((shortScore - ecoScore) / shortScore) * 100 : 0;
+    classification = classifyEcoDifference(diffPct);
+
+    // Collect intervention zones from ALL routes, not just chosen ones
+    const interventionZones = [];
+    alternativeRoutes.forEach(route => {
+      route.segments.forEach(seg => {
+        const ei = seg.exposureIndex || 0;
+        if (ei > INTERVENTION.EXPOSURE_THRESHOLD && interventionZones.length < INTERVENTION.MAX_ZONES) {
+          const midLat = (seg.start[0] + seg.end[0]) / 2;
+          const midLon = (seg.start[1] + seg.end[1]) / 2;
+          const tooClose = interventionZones.some(
+            z => haversine(z.lat, z.lon, midLat, midLon) < INTERVENTION.MIN_SPREAD_KM
+          );
+          if (!tooClose) {
+            interventionZones.push({
+              lat: midLat, lon: midLon, aqi: seg.aqi,
+              exposureIndex: ei,
+              type: ei > INTERVENTION.HIGH_EXPOSURE_THRESHOLD ? 'high' : 'moderate',
+            });
+          }
+        }
+      });
+    });
+
+    // Helper for normalized score (Environmental Value: distance * quality)
+    const getEnvironmentalValue = (pollution, dist) => {
+      if (!dist || dist <= 0) return 0;
+      const exposure = pollution / dist;
+      const cleanliness = Math.max(0.1, 1 - (exposure * 1.5));
+      return Math.round(dist * cleanliness * 5);
+    };
+
+    // RETURN ALL ROUTES FOUND
+    const convertedRoutes = alternativeRoutes.map(route => {
+      const val = getEnvironmentalValue(route.summary.totalPollutionScore, route.summary.totalDistance);
+      return {
+        id: route.id,
+        type: 'alternative', // determined below
+        geometry: route.geometry,
+        path: route.path,
+        summary: {
+          distanceKm: route.summary.totalDistance,
+          durationMin: Math.round(route.summary.duration / 60),
+          carbon: val, // Environmental Value Score
+          averageAQI: route.summary.averageAQI,
+        },
+        segments: route.segments,
+      };
+    });
+
+    // Final sorting: Highest value score for display, but eco route remains the previously chosen candidate
+    const sortedByValue = [...convertedRoutes].sort((a, b) => b.summary.carbon - a.summary.carbon);
+    shortestRouteId = alternativeRoutes.reduce((prev, curr) => 
+      (prev.summary.totalDistance < curr.summary.totalDistance) ? prev : curr).id;
+
+    // Final types and labeling
+    sortedByValue.forEach(r => {
+      if (r.id === ecoRoute.id) r.type = 'eco';
+      else if (r.id === shortestRouteId) r.type = 'shortest';
+    });
+
+    const hotspotLocation = interventionZones.length > 0
+      ? { lat: interventionZones[0].lat, lng: interventionZones[0].lon }
+      : null;
+
+    const carbonSavedKg = Math.max(shortScore - ecoScore, 0);
+    const ecoScoreValue = getEnvironmentalValue(ecoRoute.summary.totalPollutionScore, ecoRoute.summary.totalDistance);
+    const totalCredits = Math.max(0, Math.round(ecoScoreValue + 10));
+
+    console.log(`[REWARDS] Eco: ${ecoRoute.id}, Score: ${ecoScoreValue}, Credits: ${totalCredits}`);
+    console.log(`[RESPONSE] Returning ${sortedByValue.length} routes to frontend`);
+
+    res.status(200).json({
+      success: true,
+      routes: sortedByValue,
+      shortestRouteId: shortestRouteId,
+      ecoRouteId: ecoRoute.id,
+      comparison: { differencePercent: efficiencyDiff, classification },
+      interventionZones,
       hotspotLocation,
-      optimizationTriggered,
-      confidenceScore,
-      processingTimeMs: processingTime
+      rewards: {
+        carbonSavedKg: Number(carbonSavedKg.toFixed(4)),
+        creditsEarned: totalCredits,
+        ecoBonusCredits: 10,
+      },
+      optimizationTriggered: efficiencyDiff < 0,
+      processingTimeMs: Date.now() - startTime,
+      routeLabels: Object.fromEntries(
+        sortedByValue.map(r => [r.id, r.type])
+      ),
+      routeSources: Object.fromEntries(
+        alternativeRoutes.map(r => [r.id, r.source || 'generated'])
+      ),
     });
 
   } catch (error) {
-    console.error('CRITICAL ERROR IN ROUTING PIPELINE:', error);
-    res.status(500).json({ error: "Internal server error in routing pipeline", details: error.message });
+    console.error('[ROUTE] Error:', error.message);
+    res.status(200).json({
+      success: false,
+      routes: [], shortestRouteId: null, ecoRouteId: null,
+      comparison: { differencePercent: 0, classification: 'similar' },
+      interventionZones: [], hotspotLocation: null,
+      rewards: { carbonSavedKg: 0, creditsEarned: 0, ecoBonusCredits: 0 },
+      optimizationTriggered: false,
+      error: `Route calculation error: ${error.message}`,
+      routeLabels: {},
+    });
   }
 });
+
+/* ─────────────────── SIMULATION ENDPOINT ─────────────────── */
 
 app.post('/api/simulate', async (req, res) => {
   try {
     const { intervention, currentAQI, lat, lon } = req.body;
+    if (!intervention || !currentAQI || !lat || !lon)
+      return res.status(400).json({ success: false, error: 'Missing required fields' });
 
-    // Generate dummy historical data
-    const dailyAQIHistory = Array.from({ length: 30 }, () => Math.round((currentAQI || 50) - 10 + Math.random() * 20));
-    const trafficHistory = Array.from({ length: 30 }, () => Math.round(30 + Math.random() * 40));
-
-    // Calculate new AQI based on intervention effectiveness
-    let reductionFactor = 0.1;
-    if (intervention === "Green Wall") reductionFactor = 0.15;
-    if (intervention === "Algae Panel") reductionFactor = 0.25;
-    if (intervention === "Direct Air Capture") reductionFactor = 0.45;
-    if (intervention === "Building Retrofit") reductionFactor = 0.20;
-    if (intervention === "Biochar") reductionFactor = 0.10;
-    if (intervention === "Cool Roof + Solar") reductionFactor = 0.22;
-
-    const currentAQINum = Number(currentAQI) || 50;
+    const currentAQINum = Number(currentAQI);
+    const reductionFactor = 0.15 + Math.random() * 0.25;
     const newAQI = Math.round(currentAQINum * (1 - reductionFactor));
     const reductionAmount = Number((currentAQINum - newAQI).toFixed(2));
     const credits = Math.round(reductionAmount * 50);
 
-    // Generate forecasts
-    const aqiForecast = Array.from({ length: 7 }, (_, i) => Math.round(newAQI - (i * 0.5) + (Math.random() * 2)));
-    const trafficForecast = Array.from({ length: 7 }, () => Math.round(30 + Math.random() * 30));
+    const dailyAQIHistory = Array.from({ length: 30 }, () =>
+      Math.round(currentAQINum - 10 + Math.random() * 20));
+    const trafficHistory = Array.from({ length: 30 }, () =>
+      Math.round(30 + Math.random() * 40));
 
     res.json({
-      newAQI,
-      reductionAmount,
-      credits,
+      success: true, newAQI, reductionAmount, credits,
       estimatedCost: 15000 + Math.random() * 50000,
       estimatedDays: 15 + Math.floor(Math.random() * 20),
-      dailyAQIHistory,
-      trafficHistory,
-      aqiForecast,
-      trafficForecast,
+      dailyAQIHistory, trafficHistory,
       aiInsight: {
         headline: `Impact Analysis of ${intervention}`,
-        content: `The deployment of ${intervention} at this block is projected to significantly lower local particle concentrations. Real-time sensor data suggests a stable improvement curve over the next 15-30 days.`,
-        tech_specs: "V2.1 Deployment - Standard Bio-Filter",
-        recommendation: `Recommended placement for maximum efficiency is near high-traffic bottlenecks.`
-      }
+        content: `The deployment of ${intervention} at this block is projected to significantly lower local particle concentrations. Real-time sensor data suggests a stable improvement curve over the next 15–30 days.`,
+        tech_specs: 'V2.1 Deployment — Standard Bio-Filter',
+        recommendation: 'Recommended placement for maximum efficiency is near high-traffic bottlenecks.',
+      },
     });
-
   } catch (err) {
     console.error('Simulation error:', err);
-    res.status(500).json({ error: "Simulation failed" });
+    res.status(500).json({ success: false, error: 'Simulation failed' });
   }
 });
 
 /* ─────────────────── SERVER ─────────────────── */
 
-const PORT = process.env.PORT || 5001;
-
-app.listen(PORT, "0.0.0.0", () => {
-  console.log("Backend running on port: " + PORT);
-  console.log(`🚀 EcoBlocks backend listening on http://127.0.0.1:${PORT}`);
+const PORT = process.env.PORT || 5000;
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`\n🌍 Pollution-Aware Route Planner — Backend`);
+  console.log(`🚀 Listening on http://localhost:${PORT}`);
+  console.log(`📡 Adaptive sampling: 6–40 points | OSRM timeout: ${OSRM_TIMEOUT / 1000}s\n`);
 });
+
+server.timeout = 120000;

@@ -11,6 +11,7 @@ interface Props {
   onCalculateRoute: () => void;
   origin: Location | null;
   destination: Location | null;
+  loading: boolean;
 }
 
 const interventions = [
@@ -26,7 +27,7 @@ const interventions = [
     id: "algae-panel",
     name: "Algae Panel",
     emoji: "🧪",
-    description: "Bio-reactive CO2 capture",
+    description: "Bio-reactive air purification",
     cost: 25000,
     rate: "₹85 / sq.ft"
   },
@@ -34,7 +35,7 @@ const interventions = [
     id: "direct-air-capture",
     name: "Direct Air Capture",
     emoji: "🏭",
-    description: "Industrial carbon removal",
+    description: "Industrial air filtration",
     cost: 80000,
     rate: "₹40,000 / unit"
   },
@@ -50,7 +51,7 @@ const interventions = [
     id: "biochar",
     name: "Biochar",
     emoji: "🪨",
-    description: "Soil carbon sequestration",
+    description: "Soil nutrient enrichment",
     cost: 8000,
     rate: "₹2 / sq.ft"
   },
@@ -74,6 +75,7 @@ export const Sidebar: React.FC<Props> = ({
   onCalculateRoute,
   origin,
   destination,
+  loading,
 }) => {
   const handleLocateMe = () => {
     if (!navigator.geolocation) {
@@ -144,23 +146,41 @@ export const Sidebar: React.FC<Props> = ({
 
           <button
             onClick={onCalculateRoute}
-            disabled={!origin || !destination}
+            disabled={!origin || !destination || loading}
             style={{
               width: "100%",
               padding: "14px",
               borderRadius: "12px",
               border: "none",
-              backgroundColor: (origin && destination) ? "#11181C" : "#e2e8f0",
-              color: (origin && destination) ? "white" : "#94a3b8",
+              backgroundColor: (origin && destination && !loading) ? "#11181C" : "#e2e8f0",
+              color: (origin && destination && !loading) ? "white" : "#94a3b8",
               fontSize: "14px",
               fontWeight: "700",
-              cursor: (origin && destination) ? "pointer" : "not-allowed",
+              cursor: (origin && destination && !loading) ? "pointer" : "not-allowed",
               transition: "all 0.2s",
               marginTop: "8px",
-              boxShadow: (origin && destination) ? "0 4px 12px rgba(0,0,0,0.1)" : "none"
+              boxShadow: (origin && destination && !loading) ? "0 4px 12px rgba(0,0,0,0.1)" : "none",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              gap: "8px"
             }}
           >
-            Calculate Green Route
+            {loading ? (
+              <>
+                <span className="loading-spinner" style={{
+                  width: "16px",
+                  height: "16px",
+                  border: "2px solid rgba(255,255,255,0.3)",
+                  borderTop: "2px solid white",
+                  borderRadius: "50%",
+                  animation: "spin 0.8s linear infinite"
+                }}></span>
+                Calculating...
+              </>
+            ) : (
+              "Calculate Green Route"
+            )}
           </button>
         </div>
 
@@ -199,24 +219,38 @@ export const Sidebar: React.FC<Props> = ({
         <button
           className="simulate-btn"
           onClick={onSimulate}
-          disabled={!selectedIntervention}
+          disabled={!selectedIntervention || loading}
           style={{
             width: "100%",
             padding: "14px",
             borderRadius: "12px",
             border: "none",
-            backgroundColor: selectedIntervention ? "var(--brand-green)" : "#cbd5e1",
+            backgroundColor: (selectedIntervention && !loading) ? "var(--brand-green)" : "#cbd5e1",
             color: "white",
             fontSize: "16px",
             fontWeight: "700",
-            cursor: selectedIntervention ? "pointer" : "not-allowed",
+            cursor: (selectedIntervention && !loading) ? "pointer" : "not-allowed",
             display: "flex",
             alignItems: "center",
             justifyContent: "center",
             gap: "8px"
           }}
         >
-          <span>▶️</span> Run Simulation
+          {loading ? (
+            <>
+              <span className="loading-spinner" style={{
+                width: "18px",
+                height: "18px",
+                border: "2px solid rgba(255,255,255,0.3)",
+                borderTop: "2px solid white",
+                borderRadius: "50%",
+                animation: "spin 0.8s linear infinite"
+              }}></span>
+              Processing...
+            </>
+          ) : (
+            <><span>▶️</span> Run Simulation</>
+          )}
         </button>
       </div>
     </aside>

@@ -1,7 +1,8 @@
 import axios from "axios";
 
 // Ensure this matches your Vite environment variable or defaults to localhost
-const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5001/api";
+const API_BASE = import.meta.env.VITE_API_BASE || "http://localhost:5000";
+const SIMULATE_URL = `${API_BASE}/api/simulate`;
 
 /* ─────────────────── REQUEST INTERFACE ─────────────────── */
 // This matches exactly what the backend expects in req.body
@@ -52,7 +53,23 @@ export interface SimulationResult {
 
 /* ─────────────────── API FUNCTION ─────────────────── */
 export async function runSimulation(payload: SimulationRequest): Promise<SimulationResult> {
-  console.log("Calling backend:", API_BASE);
-  const res = await axios.post(`${API_BASE}/simulate`, payload);
-  return res.data;
+  try {
+    console.log("Calling backend:", SIMULATE_URL);
+    const res = await axios.post<SimulationResult>(
+      `${API_BASE}/api/simulate`,
+      payload,
+      {
+        headers: { 'Content-Type': 'application/json' }
+      }
+    );
+
+    if ((res.data as any).success === false) {
+      throw new Error((res.data as any).error || 'Simulation failed');
+    }
+
+    return res.data;
+  } catch (err: any) {
+    console.error("Error running simulation:", err);
+    throw err; // Re-throw the error for the caller to handle
+  }
 }

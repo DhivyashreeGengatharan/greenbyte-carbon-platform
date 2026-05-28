@@ -45,7 +45,7 @@ interface Props {
   estimatedCost: number;
   traffic: string;
   buildingDensity: string;
-  
+
   // Make result optional to handle loading states safely
   result?: {
     newAQI: number;
@@ -58,23 +58,23 @@ interface Props {
     aqiForecast: number[];
     trafficForecast: number[];
   };
-  
+
   onClose: () => void;
 }
 
 export const AnalyticsView: React.FC<Props> = ({
-  initialAQI, 
-  newAQI, 
-  intervention, 
-  reductionAmount, 
-  estimatedCost, 
-  traffic, 
-  buildingDensity, 
-  result, 
+  initialAQI,
+  newAQI,
+  intervention,
+  reductionAmount,
+  estimatedCost,
+  traffic,
+  buildingDensity,
+  result,
   onClose
 }) => {
   const reportRef = useRef<HTMLDivElement>(null);
-  
+
   // 2. Fix: Use useState for stable random ID (Pure Render)
   const [simulationId] = useState(() => Math.random().toString(36).substr(2, 9).toUpperCase());
   const reportDate = new Date().toLocaleDateString();
@@ -94,15 +94,15 @@ export const AnalyticsView: React.FC<Props> = ({
   const insightData = useMemo(() => {
     if (!result.aiInsight) return null;
     if (typeof result.aiInsight === 'string') {
-      try { 
-        return JSON.parse(result.aiInsight); 
-      } catch { 
-        return { 
-          headline: "Analysis Complete", 
-          content: result.aiInsight, 
-          tech_specs: "Standard Configuration", 
-          recommendation: "Continue monitoring." 
-        }; 
+      try {
+        return JSON.parse(result.aiInsight);
+      } catch {
+        return {
+          headline: "Analysis Complete",
+          content: result.aiInsight,
+          tech_specs: "Standard Configuration",
+          recommendation: "Continue monitoring."
+        };
       }
     }
     return result.aiInsight as AIInsightData;
@@ -110,10 +110,10 @@ export const AnalyticsView: React.FC<Props> = ({
 
   // Combine History + Forecast for the Main Graph
   const combinedAQILabels = [
-    ...dailyHistory.map((_, i) => `Day -${30-i}`),
-    ...aqiForecast.map((_, i) => `Day +${i+1}`)
+    ...dailyHistory.map((_, i) => `Day -${30 - i}`),
+    ...aqiForecast.map((_, i) => `Day +${i + 1}`)
   ];
-  
+
   const combinedAQIData = [
     ...dailyHistory,
     ...aqiForecast
@@ -121,8 +121,8 @@ export const AnalyticsView: React.FC<Props> = ({
 
   // Fallback if data is completely empty (prevents empty chart crash)
   if (combinedAQIData.length === 0) {
-      combinedAQIData.push(initialAQI);
-      combinedAQILabels.push('Today');
+    combinedAQIData.push(initialAQI);
+    combinedAQILabels.push('Today');
   }
 
   // COMPARISON DATA (For Bar Chart)
@@ -197,7 +197,7 @@ export const AnalyticsView: React.FC<Props> = ({
       const imgProps = pdf.getImageProperties(imgData);
       const pdfHeight = (imgProps.height * pdfWidth) / imgProps.width;
       pdf.addImage(imgData, 'PNG', 0, 0, pdfWidth, pdfHeight);
-      pdf.save(`EcoBlocks_Report_${simulationId}.pdf`);
+      pdf.save(`GreenPath_Report_${simulationId}.pdf`);
     } catch (error) { console.error(error); alert("PDF Error"); }
   };
 
@@ -217,7 +217,7 @@ export const AnalyticsView: React.FC<Props> = ({
 
         {/* REPORT TITLE */}
         <div style={{ borderBottom: '2px solid #2e7d32', paddingBottom: '20px', marginBottom: '30px', display: 'flex', justifyContent: 'space-between' }}>
-          <div><h1 style={{ color: '#2e7d32', margin: 0 }}>EcoBlocks Impact Report</h1><p style={{ margin: '5px 0 0', color: '#546e7a' }}>Generated via Digital Twin</p></div>
+          <div><h1 style={{ color: '#2e7d32', margin: 0 }}>GreenPath Impact Report</h1><p style={{ margin: '5px 0 0', color: '#546e7a' }}>Generated via Digital Twin</p></div>
           <div style={{ textAlign: 'right' }}><div style={{ color: '#37474f' }}><strong>Date:</strong> {reportDate}</div><div style={{ color: '#37474f' }}><strong>ID:</strong> {simulationId}</div></div>
         </div>
 
@@ -226,10 +226,10 @@ export const AnalyticsView: React.FC<Props> = ({
           <h3 style={{ color: '#1b5e20', marginTop: 0 }}>📝 Executive Summary</h3>
           <p style={{ color: '#333', lineHeight: '1.6' }}>
             Evaluation of <strong>{intervention}</strong> in a <strong>{buildingDensity}</strong> density block.
-            The simulation indicates a <strong>{Math.round(((initialAQI - newAQI)/initialAQI)*100)}% AQI improvement</strong>.
-            
+            The simulation indicates a <strong>{Math.round(((initialAQI - newAQI) / initialAQI) * 100)}% AQI improvement</strong>.
+
             <br />
-            <strong>Total Impact:</strong> {reductionAmount.toFixed(1)} tons CO₂ reduced. 
+            <strong>Total Impact:</strong> Optimized environmental quality.
             <br />
             <strong>Financial Est:</strong> ${estimatedCost.toLocaleString()} initial investment.
             <br />
@@ -241,7 +241,7 @@ export const AnalyticsView: React.FC<Props> = ({
         <div style={{ marginBottom: '30px' }}>
           <h4 style={{ color: '#455a64', marginBottom: '15px' }}>📈 Visual Analytics</h4>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '20px' }}>
-            
+
             {/* Graph 1: Real Trend */}
             <div style={{ border: '1px solid #eee', padding: '15px', borderRadius: '8px', height: '250px' }}>
               <p style={{ textAlign: 'center', margin: '0 0 10px', fontSize: '0.8rem', fontWeight: 'bold', color: '#546e7a' }}>30-Day History & Forecast</p>
@@ -260,14 +260,14 @@ export const AnalyticsView: React.FC<Props> = ({
               <p style={{ textAlign: 'center', margin: '0 0 10px', fontSize: '0.8rem', fontWeight: 'bold', color: '#546e7a' }}>Traffic ({traffic}) Correlation</p>
               <div style={{ height: '200px' }}><Line data={trafficChartData} options={commonOptions} /></div>
             </div>
-            
-             {/* Graph 4: Stats Box */}
-            <div style={{ border: '1px solid #eee', padding: '25px', borderRadius: '8px', height: '250px', background: '#fafafa', display:'flex', flexDirection:'column', justifyContent:'center', alignItems:'center' }}>
-               <div style={{ fontSize:'2.5rem', fontWeight:'bold', color:'#2e7d32' }}>{result.newAQI}</div>
-               <div style={{ color:'#888', textTransform:'uppercase', fontSize:'0.8rem', letterSpacing:'1px' }}>Projected AQI</div>
-               <div style={{ margin:'15px 0', width:'50%', height:'1px', background:'#ddd' }}></div>
-               <div style={{ fontSize:'1.5rem', fontWeight:'bold', color:'#1565C0' }}>{result.credits}</div>
-               <div style={{ color:'#888', textTransform:'uppercase', fontSize:'0.8rem', letterSpacing:'1px' }}>Credits Earned</div>
+
+            {/* Graph 4: Stats Box */}
+            <div style={{ border: '1px solid #eee', padding: '25px', borderRadius: '8px', height: '250px', background: '#fafafa', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center' }}>
+              <div style={{ fontSize: '2.5rem', fontWeight: 'bold', color: '#2e7d32' }}>{result.newAQI}</div>
+              <div style={{ color: '#888', textTransform: 'uppercase', fontSize: '0.8rem', letterSpacing: '1px' }}>Projected AQI</div>
+              <div style={{ margin: '15px 0', width: '50%', height: '1px', background: '#ddd' }}></div>
+              <div style={{ fontSize: '1.5rem', fontWeight: 'bold', color: '#1565C0' }}>{result.credits}</div>
+              <div style={{ color: '#888', textTransform: 'uppercase', fontSize: '0.8rem', letterSpacing: '1px' }}>Credits Earned</div>
             </div>
 
           </div>
@@ -275,39 +275,39 @@ export const AnalyticsView: React.FC<Props> = ({
 
         {/* 3. DETAILED AI INSIGHT CARD */}
         <div style={{ marginTop: '30px', border: '1px solid #e0e0e0', borderRadius: '8px', overflow: 'hidden' }}>
-            {/* Top Bar */}
-            <div style={{ background: '#f5f5f5', padding: '10px 20px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span>⚙️</span>
-              <span style={{ fontSize: '0.8rem', fontWeight: 'bold', color: '#555', textTransform:'uppercase' }}>
-                Technology Spec: {insightData?.tech_specs}
-              </span>
-            </div>
+          {/* Top Bar */}
+          <div style={{ background: '#f5f5f5', padding: '10px 20px', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <span>⚙️</span>
+            <span style={{ fontSize: '0.8rem', fontWeight: 'bold', color: '#555', textTransform: 'uppercase' }}>
+              Technology Spec: {insightData?.tech_specs}
+            </span>
+          </div>
 
-            {/* Content */}
-            <div style={{ padding: '20px' }}>
-              <h4 style={{ margin:'0 0 10px 0', color:'#2e7d32' }}>{insightData?.headline}</h4>
-              <p style={{ fontSize: '0.95rem', lineHeight: '1.6', color: '#444', margin: 0, textAlign: 'justify' }}>
-                {insightData?.content}
-              </p>
-            </div>
+          {/* Content */}
+          <div style={{ padding: '20px' }}>
+            <h4 style={{ margin: '0 0 10px 0', color: '#2e7d32' }}>{insightData?.headline}</h4>
+            <p style={{ fontSize: '0.95rem', lineHeight: '1.6', color: '#444', margin: 0, textAlign: 'justify' }}>
+              {insightData?.content}
+            </p>
+          </div>
 
-            {/* Recommendation */}
-            <div style={{ background: '#E8F5E9', padding: '15px 20px', borderTop: '1px solid #C8E6C9', display: 'flex', gap: '12px' }}>
-              <span style={{ fontSize: '1.5rem' }}>💡</span>
-              <div>
-                <div style={{ fontSize: '0.7rem', fontWeight: '700', color: '#2E7D32', textTransform: 'uppercase' }}>
-                  Strategic Recommendation
-                </div>
-                <div style={{ fontSize: '1rem', fontWeight: '600', color: '#1B5E20' }}>
-                  {insightData?.recommendation}
-                </div>
+          {/* Recommendation */}
+          <div style={{ background: '#E8F5E9', padding: '15px 20px', borderTop: '1px solid #C8E6C9', display: 'flex', gap: '12px' }}>
+            <span style={{ fontSize: '1.5rem' }}>💡</span>
+            <div>
+              <div style={{ fontSize: '0.7rem', fontWeight: '700', color: '#2E7D32', textTransform: 'uppercase' }}>
+                Strategic Recommendation
+              </div>
+              <div style={{ fontSize: '1rem', fontWeight: '600', color: '#1B5E20' }}>
+                {insightData?.recommendation}
               </div>
             </div>
+          </div>
         </div>
 
         {/* FOOTER */}
         <div style={{ marginTop: '30px', borderTop: '1px solid #eee', paddingTop: '15px', display: 'flex', justifyContent: 'space-between', fontSize: '0.7rem', color: '#90a4ae' }}>
-          <div>Data: Open-Meteo, TomTom, Mapbox. Engine: EcoBlocks v2.0</div>
+          <div>Data: Open-Meteo, TomTom, Mapbox. Engine: GreenPath v2.0</div>
           <div>Digitally Verified.</div>
         </div>
       </div>

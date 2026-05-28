@@ -11,7 +11,7 @@ interface Props {
 export const Wallet: React.FC<Props> = ({ userId, credits = 0 }) => {
   const [isMinting, setIsMinting] = useState(false);
   const [isExpanded, setIsExpanded] = useState(false); // For mobile click to expand
-  const { getIdToken } = useAuth();
+  const { token } = useAuth();
   const navigate = useNavigate();
 
   const handleMarketplace = (e: React.MouseEvent) => {
@@ -25,9 +25,6 @@ export const Wallet: React.FC<Props> = ({ userId, credits = 0 }) => {
     
     try {
       setIsMinting(true);
-      const tokenClaims = await getIdToken();
-      const token = tokenClaims?.__raw;
-
       if (!token) {
         alert("🔒 Please log in to mint credits.");
         setIsMinting(false);
@@ -64,7 +61,7 @@ export const Wallet: React.FC<Props> = ({ userId, credits = 0 }) => {
       data-credits={credits} // Used by CSS for mobile pill view
     >
       <div className="wallet-content">
-        <h4>💰 Carbon Wallet</h4>
+        <h4>💰 Green Wallet</h4>
         <div style={{ 
           display: 'flex', 
           justifyContent: 'space-between',
@@ -98,16 +95,7 @@ export const Wallet: React.FC<Props> = ({ userId, credits = 0 }) => {
         >
           🏪 Find Vendors
         </button>
-        {credits > 0 && (
-          <p style={{ 
-            fontSize: '0.75rem', 
-            color: 'var(--text-secondary)',
-            marginTop: '8px',
-            textAlign: 'center'
-          }}>
-            1 Credit = 1kg CO₂
-          </p>
-        )}
+
       </div>
     </div>
   );
